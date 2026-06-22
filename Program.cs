@@ -29,11 +29,6 @@ internal enum CertRole { Root, Subordinate, Leaf }
 
 internal enum KeyType { Rsa, Ecc, MlDsa }
 
-internal sealed class CaToolException : Exception
-{
-    public CaToolException(string message) : base(message) { }
-}
-
 internal static class Program
 {
     private static int Main(string[] args)
@@ -45,7 +40,7 @@ internal static class Program
 
             if (args.Length == 0 || a.Flag("Help", "h", "?"))
             {
-                PrintUsage();
+                Utils.PrintUsage();
                 return args.Length == 0 ? 1 : 0;
             }
 
@@ -92,7 +87,7 @@ internal static class Program
 
         DateTimeOffset notAfter;
         if (a.Get("NotAfter") is string na) notAfter = ParseWhen(na);
-        else if (a.Get("Days") is string d) notAfter = notBefore.AddDays(ParseInt(d, "Days"));
+        else if (a.Get("Days") is string d) notAfter = notBefore.AddDays(Utils.ParseInt(d, "Days"));
         else notAfter = notBefore.Add(DefaultLifetime(role));
 
         if (notAfter <= notBefore)
@@ -102,7 +97,7 @@ internal static class Program
         bool isCa = role != CertRole.Leaf;
 
         // Basic constraints
-        int? pathLen = a.Get("PathLength", "PathLen") is string pl ? ParseInt(pl, "PathLength") : null;
+        int? pathLen = a.Get("PathLength", "PathLen") is string pl ? Utils.ParseInt(pl, "PathLength") : null;
         req.CertificateExtensions.Add(new X509BasicConstraintsExtension(
             certificateAuthority: isCa,
             hasPathLengthConstraint: isCa && pathLen.HasValue,
@@ -129,9 +124,9 @@ internal static class Program
         {
             var san = new SubjectAlternativeNameBuilder();
             bool any = false;
-            foreach (var name in SplitList(a.Get("Dns", "DnsName"))) { san.AddDnsName(name); any = true; }
-            foreach (var ip in SplitList(a.Get("Ip", "IpAddress"))) { san.AddIpAddress(IPAddress.Parse(ip)); any = true; }
-            if (!any && ExtractCn(dn) is string cn && LooksLikeHostname(cn))
+            foreach (var name in Utils.SplitList(a.Get("Dns", "DnsName"))) { san.AddDnsName(name); any = true; }
+            foreach (var ip in Utils.SplitList(a.Get("Ip", "IpAddress"))) { san.AddIpAddress(IPAddress.Parse(ip)); any = true; }
+            if (!any && Utils.ExtractCn(dn) is string cn && Utils.LooksLikeHostname(cn))
             {
                 san.AddDnsName(cn);   // modern TLS ignores CN; mirror it into SAN
                 any = true;
@@ -208,7 +203,7 @@ internal static class Program
     private static void WriteOutputs(X509Certificate2 cert, CertRole role, ArgMap a)
     {
         string outPath = a.Get("Out", "Output") ?? DefaultOut(role);
-        string password = ResolvePassword(a, confirm: true);
+        string password = Utils.ResolvePassword(a, confirm: true);
 
         var pbe = new PbeParameters(PbeEncryptionAlgorithm.Aes256Cbc, HashAlgorithmName.SHA256, 600_000);
         File.WriteAllBytes(outPath, cert.ExportPkcs12(pbe, password));
@@ -318,7 +313,7 @@ internal static class Program
         switch (type)
         {
             case KeyType.Rsa:
-                int bits = a.Get("KeySize", "RsaSize", "Bits") is string s ? ParseInt(s, "KeySize") : 3072;
+                int bits = a.Get("KeySize", "RsaSize", "Bits") is string s ? Utils.ParseInt(s, "KeySize") : 3072;
                 if (bits < 2048) throw new CaToolException("RSA key size must be at least 2048 bits.");
                 return KeyMaterial.FromRsa(RSA.Create(bits));
 
@@ -400,7 +395,7 @@ internal static class Program
     private static X509Certificate2 LoadIssuer(string path, string? password)
     {
         if (!File.Exists(path)) throw new CaToolException($"issuer file not found: {path}");
-        string pw = password ?? PromptOnce($"Enter passphrase for issuer '{Path.GetFileName(path)}': ", allowEmpty: false);
+        string pw = password ?? Utils.PromptOnce($"Enter passphrase for issuer '{Path.GetFileName(path)}': ", allowEmpty: false);
         try
         {
             return X509CertificateLoader.LoadPkcs12FromFile(
@@ -438,7 +433,7 @@ internal static class Program
     private static X509Certificate2 LoadPfxForDump(string path, ArgMap a)
     {
         string pw = a.Get("Password", "Pass")
-                    ?? PromptOnce($"Passphrase for '{Path.GetFileName(path)}' (blank if none): ", allowEmpty: true);
+                    ?? Utils.PromptOnce($"Passphrase for '{Path.GetFileName(path)}' (blank if none): ", allowEmpty: true);
         return X509CertificateLoader.LoadPkcs12FromFile(path, pw, X509KeyStorageFlags.EphemeralKeySet, PfxLoaderLimits);
     }
 
@@ -547,7 +542,7 @@ internal static class Program
     private static X509KeyUsageFlags ParseKeyUsage(string spec)
     {
         X509KeyUsageFlags flags = X509KeyUsageFlags.None;
-        foreach (string token in SplitList(spec))
+        foreach (string token in Utils.SplitList(spec))
         {
             flags |= token.ToLowerInvariant() switch
             {
@@ -569,7 +564,7 @@ internal static class Program
     private static OidCollection ParseEku(string spec)
     {
         var oids = new OidCollection();
-        foreach (string token in SplitList(spec))
+        foreach (string token in Utils.SplitList(spec))
         {
             string oid = token.ToLowerInvariant() switch
             {
@@ -595,28 +590,6 @@ internal static class Program
             return dto;
         throw new CaToolException($"could not parse date/time '{s}' (try 2026-01-01 or 2026-01-01T12:00:00Z).");
     }
-
-    private static int ParseInt(string s, string what)
-    {
-        if (int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int v)) return v;
-        throw new CaToolException($"{what} must be an integer, got '{s}'.");
-    }
-
-    private static IEnumerable<string> SplitList(string? s) =>
-        string.IsNullOrWhiteSpace(s)
-            ? Array.Empty<string>()
-            : s.Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-
-    private static string? ExtractCn(X500DistinguishedName dn)
-    {
-        foreach (X500RelativeDistinguishedName rdn in dn.EnumerateRelativeDistinguishedNames())
-            if (rdn.GetSingleElementType().Value == "2.5.4.3")
-                return rdn.GetSingleElementValue();
-        return null;
-    }
-
-    private static bool LooksLikeHostname(string s) =>
-        s.Contains('.') && !s.Contains(' ') && !s.Contains('@');
 
     private static byte[] NewSerial()
     {
@@ -654,163 +627,6 @@ internal static class Program
         CertRole.Subordinate => "subordinate-ca.pfx",
         _ => "leaf.pfx",
     };
-
-    // --------------------------------------------------------------------
-    //  Console secrets
-    // --------------------------------------------------------------------
-
-    private static string ResolvePassword(ArgMap a, bool confirm)
-    {
-        if (a.Get("Password", "Pass") is string given) return given;
-
-        Console.Write("Enter passphrase to protect the private key: ");
-        string p1 = ReadSecret();
-        if (confirm)
-        {
-            Console.Write("Confirm passphrase: ");
-            string p2 = ReadSecret();
-            if (!string.Equals(p1, p2, StringComparison.Ordinal))
-                throw new CaToolException("passphrases do not match.");
-        }
-        if (p1.Length == 0) throw new CaToolException("empty passphrase is not allowed.");
-        return p1;
-    }
-
-    private static string PromptOnce(string prompt, bool allowEmpty)
-    {
-        Console.Write(prompt);
-        string s = ReadSecret();
-        if (!allowEmpty && s.Length == 0) throw new CaToolException("a passphrase is required.");
-        return s;
-    }
-
-    private static string ReadSecret()
-    {
-        if (Console.IsInputRedirected)
-            return Console.ReadLine() ?? string.Empty;
-
-        var sb = new StringBuilder();
-        while (true)
-        {
-            ConsoleKeyInfo k = Console.ReadKey(intercept: true);
-            if (k.Key == ConsoleKey.Enter) { Console.WriteLine(); break; }
-            if (k.Key == ConsoleKey.Backspace)
-            {
-                if (sb.Length > 0) { sb.Length--; Console.Write("\b \b"); }
-                continue;
-            }
-            if (!char.IsControl(k.KeyChar)) { sb.Append(k.KeyChar); Console.Write('*'); }
-        }
-        return sb.ToString();
-    }
-
-    // --------------------------------------------------------------------
-    //  Usage
-    // --------------------------------------------------------------------
-
-    private static void PrintUsage()
-    {
-        Console.WriteLine(
-@"minica - a small X.509 certificate authority (for testing)
-
-USAGE
-  minica -Root   [options]
-  minica -Subord -Issuer <ca.pfx> [options]
-  minica -Leaf   -Issuer <ca.pfx> [options]
-  minica -Dump   <file | -In <file>>
-
-KEY OPTIONS
-  -KeyType   RSA | ECC | ML-DSA           (default: ECC)
-  -KeySize   <bits>                       RSA only (default: 3072)
-  -Curve     nistP256 | nistP384 | nistP521   ECC only (default: nistP384)
-  -MLDsaLevel 44 | 65 | 87                ML-DSA only (default: 65)
-
-SUBJECT / VALIDITY
-  -Subject   ""CN=..., O=..., C=...""       distinguished name
-  -NotBefore <date>                       e.g. 2026-01-01 or 2026-01-01T00:00:00Z
-  -NotAfter  <date>
-  -Days      <n>                          lifetime in days from NotBefore
-
-EXTENSIONS
-  -KeyUsage  digitalSignature,keyCertSign,crlSign,keyEncipherment,...
-  -Eku       serverAuth,clientAuth,codeSigning,...   (or raw OIDs)
-  -PathLength <n>                         CA basic-constraints path length
-  -Dns       host1,host2                  leaf SAN DNS names
-  -Ip        10.0.0.1,...                 leaf SAN IP addresses
-  -Cdp       http://crl.example/ca.crl    CRL distribution point
-
-SIGNING / OUTPUT
-  -Issuer          <ca.pfx>               required for -Subord / -Leaf
-  -IssuerPassword  <pw>                   prompted if omitted
-  -Out             <out.pfx>              also writes a sibling .cer
-  -Password        <pw>                   prompted (with confirm) if omitted
-
-EXAMPLES
-  minica -Root -Subject ""CN=PQ Root CA"" -KeyType ML-DSA -MLDsaLevel 65 -Out root.pfx
-  minica -Subord -Issuer root.pfx -Subject ""CN=PQ Issuing CA"" -KeyType ECC -Out sub.pfx
-  minica -Leaf -Issuer sub.pfx -Subject ""CN=test.local"" -Dns test.local,www.test.local \
-         -Cdp http://crl.test.local/sub.crl -Out leaf.pfx
-  minica -Dump leaf.pfx");
-    }
-
-    // --------------------------------------------------------------------
-    //  Argument map
-    // --------------------------------------------------------------------
-
-    private sealed class ArgMap
-    {
-        private static readonly HashSet<string> BoolFlags = new(StringComparer.OrdinalIgnoreCase)
-        {
-            "Root", "Subord", "Subordinate", "Leaf", "End", "Dump", "Help", "h", "?",
-        };
-
-        private readonly Dictionary<string, string> _opts = new(StringComparer.OrdinalIgnoreCase);
-        private readonly HashSet<string> _flags = new(StringComparer.OrdinalIgnoreCase);
-        private readonly List<string> _positional = new();
-
-        public IReadOnlyList<string> Positional => _positional;
-
-        public static ArgMap Parse(string[] args)
-        {
-            var m = new ArgMap();
-            for (int i = 0; i < args.Length; i++)
-            {
-                string tok = args[i];
-                if (tok.Length == 0) continue;
-
-                if (tok[0] != '-')
-                {
-                    m._positional.Add(tok);
-                    continue;
-                }
-
-                string key = tok.TrimStart('-');
-                if (key.Length == 0) throw new CaToolException("a bare '-' is not a valid option.");
-
-                if (BoolFlags.Contains(key))
-                {
-                    m._flags.Add(key);
-                    continue;
-                }
-
-                if (i + 1 >= args.Length) throw new CaToolException($"option '-{key}' requires a value.");
-                m._opts[key] = args[++i];
-            }
-            return m;
-        }
-
-        public bool Flag(params string[] names) => names.Any(n => _flags.Contains(n));
-
-        public string? Get(params string[] names)
-        {
-            foreach (string n in names)
-                if (_opts.TryGetValue(n, out string? v)) return v;
-            return null;
-        }
-
-        public string Require(string name) =>
-            Get(name) ?? throw new CaToolException($"missing required option -{name}.");
-    }
 
     // --------------------------------------------------------------------
     //  Key holder
