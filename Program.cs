@@ -165,6 +165,8 @@ internal static class Program
             using X509Certificate2 issuer = LoadIssuer(issuerPath, a.Get("IssuerPassword", "IssuerPass"));
             if (!issuer.HasPrivateKey)
                 throw new CaToolException("issuer PFX does not contain a usable private key.");
+            if (role == CertRole.Subordinate)
+                Utils.ValidateIntermediateCn(dn, issuer.SubjectName);
             CertificateUsage.ValidateIssuerEkus(issuer, ekuSpec);
 
             req.CertificateExtensions.Add(

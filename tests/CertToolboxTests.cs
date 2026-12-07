@@ -249,13 +249,14 @@ public sealed class CertToolboxTests : IDisposable
     public void IntermediateWizardOffersMultiplePurposesWithoutAdvancedSettings(bool restrictPurposes)
     {
         string rootPath = Path.Combine(_directory, "root.pfx");
-        using X509Certificate2 root = Program.CreateCertificate(Options("CN=Existing Root") with { Days = 100 });
+        using X509Certificate2 root = Program.CreateCertificate(Options("CN=Existing Root, O=Root Org") with { Days = 100 });
         Program.ExportCertificate(root, rootPath, Passphrase);
         string path = Path.Combine(_directory, "intermediate.pfx");
         using var console = Console();
         Select(console, 1);
         PickExternalFile(console, rootPath);
         Enter(console, Passphrase);
+        Enter(console, "existing root");
         Enter(console, "Purpose Restricted CA");
         SelectAlgorithm(console, 0, allowMlDsa: false);
         Select(console, 0);
@@ -280,6 +281,8 @@ public sealed class CertToolboxTests : IDisposable
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         using X509Certificate2 intermediate = Program.LoadIssuer(path, Passphrase);
+        Assert.Equal("CN=Purpose Restricted CA", intermediate.Subject);
+        Assert.Contains("The intermediate CN must differ from its issuer's CN.", console.Output);
         Assert.True(intermediate.Extensions.OfType<X509BasicConstraintsExtension>().Single().CertificateAuthority);
         Assert.Equal(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign,
             intermediate.Extensions.OfType<X509KeyUsageExtension>().Single().KeyUsages);
@@ -298,6 +301,35 @@ public sealed class CertToolboxTests : IDisposable
         Assert.Contains("OCSP response signing", console.Output);
         Assert.Contains("Any extended key usage", console.Output);
         Assert.Contains("Custom OIDs", console.Output);
+    }
+
+    [Theory]
+    [InlineData(1, "CN=Existing Root", false)]
+    [InlineData(1, "CN=existing root, O=Different Org", false)]
+    [InlineData(1, "CN=\" Existing Root \", O=Different Org", false)]
+    [InlineData(1, "CN=Different Intermediate", true)]
+    [InlineData(2, "CN=Existing Root", true)]
+    public void IntermediateIssuerCnCollisionsAreRejected(int role, string subject, bool permitted)
+    {
+        string issuerPath = Path.Combine(_directory, "root.pfx");
+        using X509Certificate2 root = Program.CreateCertificate(Options("CN=Existing Root, O=Root Org") with { Days = 100 });
+        Program.ExportCertificate(root, issuerPath, Passphrase);
+        var options = Options(subject) with
+        {
+            Role = (CertRole)role,
+            IssuerPath = issuerPath,
+            IssuerPassword = Passphrase,
+        };
+        if (permitted)
+        {
+            using X509Certificate2 certificate = Program.CreateCertificate(options);
+            Assert.Equal(root.Subject, certificate.Issuer);
+        }
+        else
+        {
+            var error = Assert.Throws<CaToolException>(() => Program.CreateCertificate(options));
+            Assert.Contains("The intermediate CN must differ from its issuer's CN.", error.Message);
+        }
     }
 
     [Theory]

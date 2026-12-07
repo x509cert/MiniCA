@@ -100,7 +100,12 @@ internal sealed class CertToolbox(IAnsiConsole console)
             };
         }
 
-        options = options with { Subject = Ask("Subject distinguished name (CN=...)", options.Subject, ValidateSubject, editableDefault: true) };
+        options = options with
+        {
+            Subject = Ask("Subject distinguished name (CN=...)", options.Subject,
+                value => ValidateSubject(value, role == CertRole.Subordinate ? issuer?.SubjectName : null),
+                editableDefault: true),
+        };
         options = ConfigureKey(options, issuer is null || IsMlDsa(issuer));
         options = options with
         {
@@ -618,11 +623,14 @@ internal sealed class CertToolbox(IAnsiConsole console)
     private static int IssuerLifetimeDays(X509Certificate2 cert) =>
         (int)Math.Floor((cert.NotAfter.ToUniversalTime() - DateTime.UtcNow.AddHours(-1)).TotalDays);
 
-    private static ValidationResult ValidateSubject(string value) =>
+    private static ValidationResult ValidateSubject(string value, X500DistinguishedName? issuer = null) =>
         Validate(() =>
         {
-            if (string.IsNullOrWhiteSpace(Utils.ExtractCn(new X500DistinguishedName(value))))
+            var subject = new X500DistinguishedName(value);
+            if (string.IsNullOrWhiteSpace(Utils.ExtractCn(subject)))
                 throw new CaToolException("Enter a common name after CN=.");
+            if (issuer is not null)
+                Utils.ValidateIntermediateCn(subject, issuer);
         });
 
     private static ValidationResult ValidateDns(string value) => Validate(() =>

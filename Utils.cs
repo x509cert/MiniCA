@@ -37,6 +37,15 @@ internal static class Utils
         return null;
     }
 
+    public static void ValidateIntermediateCn(X500DistinguishedName subject, X500DistinguishedName issuer)
+    {
+        string? commonName = ExtractCn(subject);
+        string? issuerCommonName = ExtractCn(issuer);
+        if (!string.IsNullOrWhiteSpace(commonName) && !string.IsNullOrWhiteSpace(issuerCommonName) &&
+            string.Equals(commonName.Trim(), issuerCommonName.Trim(), StringComparison.OrdinalIgnoreCase))
+            throw new CaToolException("The intermediate CN must differ from its issuer's CN.");
+    }
+
     public static bool LooksLikeHostname(string s) =>
         s.Contains('.') && !s.Contains(' ') && !s.Contains('@');
 

@@ -63,6 +63,8 @@ and confirmed.
 
 The subject prompt starts with an editable `CN=` prefix: type the common name
 after it, or edit the input to supply a full distinguished name.
+An intermediate's CN must differ from its issuing CA's CN, ignoring case and
+surrounding whitespace. The wizard prompts again if they match; the CLI rejects it.
 
 Intermediate creation always offers an EKU checkbox list; leaf creation offers
 it in advanced extensions. MiniCA then
