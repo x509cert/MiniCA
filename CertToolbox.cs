@@ -12,7 +12,7 @@ using Spectre.Console;
 
 namespace MiniCa;
 
-internal sealed class Workshop(IAnsiConsole console)
+internal sealed class CertToolbox(IAnsiConsole console)
 {
     private const string Cancel = "Cancel wizard";
     private const string Continue = "Continue";
@@ -23,13 +23,13 @@ internal sealed class Workshop(IAnsiConsole console)
         if (Console.IsInputRedirected || Console.IsOutputRedirected ||
             !AnsiConsole.Profile.Capabilities.Interactive)
             throw new CaToolException("-Interactive needs an interactive terminal. Use -Help for scriptable commands.");
-        return new Workshop(AnsiConsole.Console).RunLoop();
+        return new CertToolbox(AnsiConsole.Console).RunLoop();
     }
 
     internal int RunLoop()
     {
         _console.Write(new FigletText("MiniCA").Color(Color.Cyan1));
-        _console.Write(new Rule("[bold cyan]Certificate Workshop[/]").LeftJustified());
+        _console.Write(new Rule("[bold cyan]CertToolbox[/]").LeftJustified());
         _console.MarkupLine("[grey]Test certificates, made easy. No trust-store changes are made.[/]");
         _console.MarkupLine("[grey]Type /back at any text prompt to cancel. Ctrl+C exits.[/]");
         _console.MarkupLine(MLDsa.IsSupported
@@ -53,13 +53,13 @@ internal sealed class Workshop(IAnsiConsole console)
                     case "Build a complete test chain": CreateChain(); break;
                     case "Inspect a certificate": Inspect(); break;
                     default:
-                        _console.MarkupLine("[cyan]Workshop closed.[/]");
+                        _console.MarkupLine("[cyan]CertToolbox closed.[/]");
                         return 0;
                 }
             }
             catch (OperationCanceledException)
             {
-                _console.MarkupLine("[grey]Cancelled. Back at the workshop.[/]");
+                _console.MarkupLine("[grey]Cancelled. Back at CertToolbox.[/]");
             }
             catch (Exception ex) when (ex is CaToolException or CryptographicException or
                 IOException or UnauthorizedAccessException or ArgumentException)
@@ -81,9 +81,8 @@ internal sealed class Workshop(IAnsiConsole console)
         var options = new CertificateOptions
         {
             Role = role,
-            Subject = Program.DefaultSubject(role),
+            Subject = "CN=",
             Days = (int)Program.DefaultLifetime(role).TotalDays,
-            OutputPath = Program.DefaultOut(role),
             IssuerPath = role == CertRole.Root ? null : issuerPath,
             IssuerPassword = role == CertRole.Root ? null : issuerPassword,
         };
@@ -98,11 +97,10 @@ internal sealed class Workshop(IAnsiConsole console)
                 Eku = preset switch { "TLS server" or "Localhost HTTPS" => "serverAuth", "TLS client" => "clientAuth", _ => null },
                 DnsNames = preset == "Localhost HTTPS" ? "localhost" : null,
                 IpAddresses = preset == "Localhost HTTPS" ? "127.0.0.1,::1" : null,
-                OutputPath = preset == "Localhost HTTPS" ? "localhost.pfx" : options.OutputPath,
             };
         }
 
-        options = options with { Subject = Ask("Subject distinguished name", options.Subject, ValidateSubject) };
+        options = options with { Subject = Ask("Subject distinguished name (CN=...)", options.Subject, ValidateSubject, editableDefault: true) };
         options = ConfigureKey(options, issuer is null || IsMlDsa(issuer));
         options = options with
         {
@@ -130,9 +128,19 @@ internal sealed class Workshop(IAnsiConsole console)
             if (Confirm("Choose EKU restrictions and key usages for this root CA?", defaultValue: false))
                 options = ConfigureUsages(options);
         }
+        else if (role == CertRole.Subordinate)
+        {
+            options = ConfigureUsages(options, issuer);
+        }
         if (Confirm("Configure advanced extensions?", defaultValue: false))
-            options = ConfigureExtensions(options, configureUsages: role != CertRole.Root);
-        options = options with { OutputPath = Ask("Output private-key file (.pfx or .p12)", options.OutputPath, ValidateOutput) };
+            options = ConfigureExtensions(options, configureUsages: role == CertRole.Leaf, issuer: issuer);
+        if (issuer is not null)
+            CertificateUsage.ValidateIssuerEkus(issuer, options.Eku ?? (role == CertRole.Leaf ? "serverAuth,clientAuth" : null));
+        options = options with
+        {
+            OutputPath = Ask("Output private-key file (.pfx or .p12)",
+                Program.DefaultOut(role, options.Subject), ValidateOutput),
+        };
         ValidateDestinations([options]);
 
         Step("2. Review");
@@ -203,7 +211,7 @@ internal sealed class Workshop(IAnsiConsole console)
         };
     }
 
-    private CertificateOptions ConfigureExtensions(CertificateOptions options, bool configureUsages)
+    private CertificateOptions ConfigureExtensions(CertificateOptions options, bool configureUsages, X509Certificate2? issuer = null)
     {
         if (options.Role != CertRole.Leaf)
         {
@@ -213,7 +221,7 @@ internal sealed class Workshop(IAnsiConsole console)
                     ValidationResult.Error("Enter a nonnegative integer."), optional: true);
             options = options with { PathLength = length.Length == 0 ? null : int.Parse(length, CultureInfo.InvariantCulture) };
         }
-        if (configureUsages) options = ConfigureUsages(options);
+        if (configureUsages) options = ConfigureUsages(options, issuer);
         return options with
         {
             Cdp = NullIfEmpty(Ask("CRL distribution URI (optional)", options.Cdp,
@@ -222,7 +230,7 @@ internal sealed class Workshop(IAnsiConsole console)
         };
     }
 
-    internal CertificateOptions ConfigureUsages(CertificateOptions options)
+    internal CertificateOptions ConfigureUsages(CertificateOptions options, X509Certificate2? issuer = null)
     {
         const string custom = "Custom OIDs...";
         while (true)
@@ -234,12 +242,18 @@ internal sealed class Workshop(IAnsiConsole console)
             string[] defaults = CertificateUsage.EkuChoices
                 .Where(choice => currentOids.Contains(CertificateUsage.EkuOids(choice.Name)[0], StringComparer.Ordinal))
                 .Select(choice => choice.Name).Concat(customOids.Length > 0 ? [custom] : Array.Empty<string>()).ToArray();
-            _console.MarkupLine(options.Role == CertRole.Root
-                ? "[grey]Leave all EKUs unchecked for a general-purpose root. Selecting EKUs can restrict descendant certificates.[/]"
-                : "[grey]No EKUs checked = no EKU extension. Preset purposes are already checked.[/]");
-            string[] selectedEkus = Checkboxes(options.Role == CertRole.Root
-                    ? "Root CA EKU restrictions (optional)"
-                    : "Extended key usage - what will this certificate do?",
+            _console.MarkupLine(options.Role switch
+            {
+                CertRole.Root => "[grey]Leave all EKUs unchecked for a general-purpose root. Selecting EKUs can restrict descendant certificates.[/]",
+                CertRole.Subordinate => "[grey]Select all permitted descendant purposes. No checks = no EKU restriction of its own; a restricted issuer requires an explicit subset.[/]",
+                _ => "[grey]No EKUs checked = no EKU extension. Preset purposes are already checked.[/]",
+            });
+            string[] selectedEkus = Checkboxes(options.Role switch
+                {
+                    CertRole.Root => "Root CA EKU restrictions (optional)",
+                    CertRole.Subordinate => "Intermediate CA EKU restrictions - select permitted purposes",
+                    _ => "Extended key usage - what will this certificate do?",
+                },
                 CertificateUsage.EkuChoices.Select(choice => choice.Name).Concat([custom]).ToArray(),
                 defaults, name =>
                 {
@@ -273,9 +287,21 @@ internal sealed class Workshop(IAnsiConsole console)
                 });
             string ku = string.Join(",", selectedKus);
             var check = CertificateUsage.Check(options.Role, options.KeyType, eku, Program.ParseKeyUsage(ku));
-            if (check.Errors.Count > 0)
+            var errors = check.Errors.ToList();
+            if (issuer is not null)
             {
-                _console.Write(new Panel(new Text(string.Join(Environment.NewLine, check.Errors), new Style(Color.Red)))
+                try
+                {
+                    CertificateUsage.ValidateIssuerEkus(issuer, eku);
+                }
+                catch (CaToolException ex)
+                {
+                    errors.Add(ex.Message);
+                }
+            }
+            if (errors.Count > 0)
+            {
+                _console.Write(new Panel(new Text(string.Join(Environment.NewLine, errors), new Style(Color.Red)))
                     .Header("[red]KU / EKU conflicts[/]").Border(BoxBorder.Rounded));
                 options = options with { Eku = eku };
                 Choose("Resolve the conflicts before creating the certificate", ["Edit EKU and KU selections", Cancel]);
@@ -318,8 +344,12 @@ internal sealed class Workshop(IAnsiConsole console)
     {
         Step("1. Plan a complete chain");
         _console.MarkupLine("[grey]One wizard, three certificates: root CA -> issuing CA -> leaf.[/]");
-        string directory = Ask("Output directory (must exist)", ".", s => Directory.Exists(s)
-            ? ValidationResult.Success() : ValidationResult.Error("Choose an existing directory."));
+        string directory = Ask("Output directory", Program.OutputDirectory,
+            s => Validate(() =>
+            {
+                if (!Program.CanUseOutputDirectory(s))
+                    throw new CaToolException("Choose an existing directory, or a Certs folder in an existing directory.");
+            }));
         string name = Ask("CA name", "MiniCA Test", s => Validate(() => new X500DistinguishedName("CN=" + s)));
         string hostname = Ask("Leaf DNS name", "localhost", ValidateDns);
         if (Utils.SplitList(hostname).Count() != 1)
@@ -329,7 +359,7 @@ internal sealed class Workshop(IAnsiConsole console)
             Role = CertRole.Root,
             Subject = "CN=" + name + " Root CA",
             Days = (int)Program.DefaultLifetime(CertRole.Root).TotalDays,
-            OutputPath = Path.Combine(directory, "root-ca.pfx"),
+            OutputPath = Program.DefaultOut(CertRole.Root, "CN=" + name + " Root CA", directory),
         }, allowMlDsa: true);
         // One algorithm profile keeps all three signatures compatible, including ML-DSA.
         var subordinate = root with
@@ -337,7 +367,7 @@ internal sealed class Workshop(IAnsiConsole console)
             Role = CertRole.Subordinate,
             Subject = "CN=" + name + " Issuing CA",
             Days = (int)Program.DefaultLifetime(CertRole.Subordinate).TotalDays,
-            OutputPath = Path.Combine(directory, "subordinate-ca.pfx"),
+            OutputPath = Program.DefaultOut(CertRole.Subordinate, "CN=" + name + " Issuing CA", directory),
             IssuerPath = root.OutputPath,
             PathLength = 0,
         };
@@ -349,7 +379,7 @@ internal sealed class Workshop(IAnsiConsole console)
             Eku = "serverAuth",
             IpAddresses = hostname == "localhost" ? "127.0.0.1,::1" : null,
             Days = (int)Program.DefaultLifetime(CertRole.Leaf).TotalDays,
-            OutputPath = Path.Combine(directory, "leaf.pfx"),
+            OutputPath = Program.DefaultOut(CertRole.Leaf, "CN=" + hostname, directory),
             IssuerPath = subordinate.OutputPath,
         };
         CertificateOptions[] chain = [root, subordinate, leaf];
@@ -402,9 +432,8 @@ internal sealed class Workshop(IAnsiConsole console)
         string state = cert.NotBefore.ToUniversalTime() > now ? "Not yet valid" :
             cert.NotAfter.ToUniversalTime() <= now ? "Expired" : "Within validity period";
         Color color = state == "Within validity period" ? Color.Green : Color.Yellow;
-        _console.Write(new Panel(new Text($"{cert.Subject}\n{state}", new Style(color)))
-            .Header("[cyan]Certificate inspector[/]").Border(BoxBorder.Rounded));
         var identity = Details();
+        identity.Columns[0].NoWrap();
         Row(identity, "File", Path.GetFullPath(path));
         Row(identity, "Subject", cert.Subject);
         Row(identity, "Issuer", cert.Issuer);
@@ -413,23 +442,29 @@ internal sealed class Workshop(IAnsiConsole console)
         Row(identity, "Version", "v" + cert.Version);
         Row(identity, "Valid from (UTC)", cert.NotBefore.ToUniversalTime().ToString("u"));
         Row(identity, "Valid until (UTC)", cert.NotAfter.ToUniversalTime().ToString("u"));
-        _console.Write(identity);
-        var keys = Details();
-        Row(keys, "Public key", Program.DescribePublicKey(cert));
-        Row(keys, "Signature", Program.Describe(cert.SignatureAlgorithm));
-        Row(keys, "Private key", cert.HasPrivateKey ? "Present" : "Not present");
-        Row(keys, "SHA-256", cert.GetCertHashString(HashAlgorithmName.SHA256));
-        Row(keys, "SHA-1", cert.Thumbprint);
-        _console.Write(new Panel(keys).Header("[cyan]Keys & fingerprints[/]").Border(BoxBorder.Rounded));
-        var extensions = new Table().Border(TableBorder.Rounded).AddColumn("Extension").AddColumn("Details");
+        identity.AddEmptyRow();
+        identity.AddRow(new Markup("[cyan]Keys & fingerprints[/]"), Text.Empty);
+        Row(identity, "Public key", $"{Program.DescribePublicKey(cert)} ({cert.PublicKey.EncodedKeyValue.RawData.Length} bytes)");
+        Row(identity, "Signature", Program.Describe(cert.SignatureAlgorithm));
+        Row(identity, "Private key", cert.HasPrivateKey ? "Present" : "Not present");
+        Row(identity, "SHA-256", cert.GetCertHashString(HashAlgorithmName.SHA256));
+        Row(identity, "SHA-1", cert.Thumbprint);
+        identity.AddEmptyRow();
+        identity.AddRow(new Markup("[cyan]Extensions[/]"), Text.Empty);
+        Row(identity, "Extension", "Details");
         foreach (X509Extension extension in cert.Extensions)
         {
             var description = new StringBuilder();
-            Program.AppendExtension(description, extension);
-            extensions.AddRow(new Text(extension.Oid?.Value ?? "?"), new Text(description.ToString().TrimEnd()));
+            Program.AppendExtension(description, extension, includeOid: false);
+            Row(identity, extension.Oid?.Value ?? "?", description.ToString().Trim());
         }
-        _console.Write(extensions);
-        _console.MarkupLine("[grey]Inspection does not verify trust, signatures, or revocation.[/]");
+        var content = new Rows(
+            new Text($"{cert.Subject}\n{state}", new Style(color)),
+            Text.Empty,
+            identity,
+            Text.Empty,
+            new Text("Inspection does not verify trust, signatures, or revocation.", new Style(Color.Grey)));
+        _console.Write(new Panel(content).Header("[cyan]Certificate inspector[/]").Border(BoxBorder.Rounded));
     }
 
     internal void Review(CertificateOptions options)
@@ -505,13 +540,19 @@ internal sealed class Workshop(IAnsiConsole console)
 
     private string PickFile(string title, params string[] patterns)
     {
-        string[] files = patterns.SelectMany(p => Directory.EnumerateFiles(".", p))
-            .Distinct().OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToArray();
+        string[] files = CertificateFileChoices(patterns);
         var choices = files.Concat(["Enter a path...", Cancel]).ToArray();
         string chosen = Choose(title, choices);
         return chosen == "Enter a path..."
             ? Ask("File path", validate: s => File.Exists(s) ? ValidationResult.Success() : ValidationResult.Error("File not found."))
             : chosen;
+    }
+
+    internal static string[] CertificateFileChoices(params string[] patterns)
+    {
+        string[] directories = Directory.Exists(Program.OutputDirectory) ? [".", Program.OutputDirectory] : ["."];
+        return directories.SelectMany(directory => patterns.SelectMany(p => Directory.EnumerateFiles(directory, p)))
+            .Distinct().OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
     private string Choose(string title, IEnumerable<string> choices)
@@ -527,11 +568,13 @@ internal sealed class Workshop(IAnsiConsole console)
         _console.Prompt(new ConfirmationPrompt(Markup.Escape(title)) { DefaultValue = defaultValue });
 
     private string Ask(string title, string? defaultValue = null, Func<string, ValidationResult>? validate = null,
-        bool optional = false, bool secret = false)
+        bool optional = false, bool secret = false, bool editableDefault = false)
     {
-        var prompt = new TextPrompt<string>("[cyan]" + Markup.Escape(title) + "[/]");
+        var prompt = new TextPrompt<string>("[cyan]" + Markup.Escape(title) + "[/]")
+            .WithConverter(Markup.Escape);
         if (optional) prompt.AllowEmpty();
         if (!string.IsNullOrEmpty(defaultValue)) prompt.DefaultValue(defaultValue);
+        if (editableDefault) prompt.EditableDefaultValue(true).HideDefaultValue();
         if (secret) prompt.Secret();
         prompt.Validate(value =>
         {
@@ -576,7 +619,11 @@ internal sealed class Workshop(IAnsiConsole console)
         (int)Math.Floor((cert.NotAfter.ToUniversalTime() - DateTime.UtcNow.AddHours(-1)).TotalDays);
 
     private static ValidationResult ValidateSubject(string value) =>
-        Validate(() => new X500DistinguishedName(value));
+        Validate(() =>
+        {
+            if (string.IsNullOrWhiteSpace(Utils.ExtractCn(new X500DistinguishedName(value))))
+                throw new CaToolException("Enter a common name after CN=.");
+        });
 
     private static ValidationResult ValidateDns(string value) => Validate(() =>
     {
@@ -600,7 +647,7 @@ internal sealed class Workshop(IAnsiConsole console)
             string path = Path.GetFullPath(value);
             if (Path.GetFileName(path).IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
                 throw new CaToolException("The output filename contains invalid characters.");
-            if (!Directory.Exists(Path.GetDirectoryName(path)))
+            if (!Program.CanUseOutputDirectory(Path.GetDirectoryName(path)!))
                 throw new CaToolException("The output directory does not exist.");
             if (Directory.Exists(path) || Directory.Exists(Path.ChangeExtension(path, ".cer")))
                 throw new CaToolException("An output path names a directory. Choose a different filename.");

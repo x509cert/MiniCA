@@ -104,7 +104,7 @@ internal static class Utils
               minica -Subord -Issuer <ca.pfx> [options]
               minica -Leaf   -Issuer <ca.pfx> [options]
               minica -Dump   <file | -In <file>>
-              minica -Interactive                    guided certificate workshop
+              minica -Interactive                    guided CertToolbox interface
 
             KEY OPTIONS
               -KeyType   RSA | ECC | ML-DSA           (default: ECC)
@@ -116,7 +116,7 @@ internal static class Utils
               -Subject   "CN=..., O=..., C=..."       distinguished name
               -NotBefore <date>                       e.g. 2026-01-01 or 2026-01-01T00:00:00Z
               -NotAfter  <date>
-              -Days      <n>                          lifetime in days from NotBefore
+              -Days      <n>                          lifetime in days from NotBefore (defaults: root 730, subordinate 365, leaf 90)
 
             EXTENSIONS
               -KeyUsage  digitalSignature,keyCertSign,crlSign,keyEncipherment,...
@@ -129,30 +129,31 @@ internal static class Utils
             SIGNING / OUTPUT
               -Issuer          <ca.pfx>               required for -Subord / -Leaf
               -IssuerPassword  <pw>                   prompted if omitted
-              -Out             <out.pfx>              also writes a sibling .cer
+              -Out             <out.pfx>              default: Certs\<CN-no-spaces>.<role>.pfx; also writes a sibling .cer
+                                                     role: root, intermediate, or leaf
               -Password        <pw>                   prompted (with confirm) if omitted
 
             EXAMPLES
-              minica -Root -Subject "CN=PQ Root CA" -KeyType ML-DSA -MLDsaLevel 65 -Out root.pfx
-              minica -Subord -Issuer root.pfx -Subject "CN=PQ Issuing CA" -KeyType ECC -Out sub.pfx
-              minica -Leaf -Issuer sub.pfx -Subject "CN=test.local" -Dns test.local,www.test.local \
-                     -Cdp http://crl.test.local/sub.crl -Out leaf.pfx
-              minica -Dump leaf.pfx
+              minica -Root -Subject "CN=PQ Root CA" -KeyType ML-DSA -MLDsaLevel 65
+              minica -Subord -Issuer Certs\PQRootCA.root.pfx -Subject "CN=PQ Issuing CA" -KeyType ECC
+              minica -Leaf -Issuer Certs\PQIssuingCA.intermediate.pfx -Subject "CN=test.local" -Dns test.local,www.test.local \
+                     -Cdp http://crl.test.local/sub.crl
+              minica -Dump Certs\test.local.leaf.pfx
 
             ML-DSA EXAMPLES (post-quantum, FIPS 204)
               # Self-signed root CA at each security level (44 / 65 / 87)
-              minica -Root -KeyType ML-DSA -MLDsaLevel 44 -Subject "CN=PQ Root CA 44" -Out root44.pfx
-              minica -Root -KeyType ML-DSA -MLDsaLevel 65 -Subject "CN=PQ Root CA 65" -Out root65.pfx
-              minica -Root -KeyType ML-DSA -MLDsaLevel 87 -Subject "CN=PQ Root CA 87" -Out root87.pfx
+              minica -Root -KeyType ML-DSA -MLDsaLevel 44 -Subject "CN=PQ Root CA 44"
+              minica -Root -KeyType ML-DSA -MLDsaLevel 65 -Subject "CN=PQ Root CA 65"
+              minica -Root -KeyType ML-DSA -MLDsaLevel 87 -Subject "CN=PQ Root CA 87"
 
               # Full post-quantum chain: root -> subordinate -> leaf
               # NOTE: an ML-DSA certificate can only be signed by an ML-DSA issuer.
-              minica -Root   -KeyType ML-DSA -MLDsaLevel 87 -Subject "CN=PQ Root CA"     -Out root.pfx
-              minica -Subord -KeyType ML-DSA -MLDsaLevel 65 -Issuer root.pfx -Subject "CN=PQ Issuing CA" -Out sub.pfx
-              minica -Leaf   -KeyType ML-DSA -MLDsaLevel 65 -Issuer sub.pfx  -Subject "CN=test.local" -Dns test.local -Out leaf.pfx
+              minica -Root   -KeyType ML-DSA -MLDsaLevel 87 -Subject "CN=PQ Root CA"
+              minica -Subord -KeyType ML-DSA -MLDsaLevel 65 -Issuer Certs\PQRootCA.root.pfx -Subject "CN=PQ Issuing CA"
+              minica -Leaf   -KeyType ML-DSA -MLDsaLevel 65 -Issuer Certs\PQIssuingCA.intermediate.pfx -Subject "CN=test.local" -Dns test.local
 
               # Confirm the algorithm on any output (look for "ML-DSA-65")
-              minica -Dump leaf.pfx
+              minica -Dump Certs\test.local.leaf.pfx
             """);
     }
 }

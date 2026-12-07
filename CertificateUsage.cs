@@ -45,6 +45,21 @@ internal static class CertificateUsage
         flags == X509KeyUsageFlags.None ? "None" : string.Join(Environment.NewLine,
             KuNames(flags).Select(name => $"{name}: {KuChoices.First(choice => choice.Name == name).Label}"));
 
+    internal static void ValidateIssuerEkus(X509Certificate2 issuer, string? eku)
+    {
+        var extension = issuer.Extensions.OfType<X509EnhancedKeyUsageExtension>().FirstOrDefault();
+        if (extension is null) return;
+        var allowed = extension.EnhancedKeyUsages.Cast<Oid>()
+            .Select(oid => oid.Value!).ToHashSet(StringComparer.Ordinal);
+        if (allowed.Contains("2.5.29.37.0")) return;
+        string[] requested = EkuOids(eku ?? "");
+        if (requested.Length == 0)
+            throw new CaToolException("Issuer EKU restrictions require explicit child EKUs. Select purposes allowed by the issuer.");
+        string[] denied = requested.Where(oid => !allowed.Contains(oid)).ToArray();
+        if (denied.Length > 0)
+            throw new CaToolException($"Issuer EKU restrictions do not permit: {string.Join(", ", denied)}.");
+    }
+
     internal static X509KeyUsageFlags Suggest(CertRole role, KeyType keyType, string eku)
     {
         if (role != CertRole.Leaf)
@@ -106,7 +121,9 @@ internal static class CertificateUsage
         if (!isCa && flags.HasFlag(X509KeyUsageFlags.CrlSign))
             warnings.Add("CRL signing on a leaf is unusual; use it only for a dedicated CRL signer.");
         if (oids.Contains("2.5.29.37.0", StringComparer.Ordinal))
-            warnings.Add("Any extended key usage does not guarantee acceptance by applications that require a specific EKU.");
+            warnings.Add(isCa
+                ? "Any extended key usage leaves MiniCA issuance unrestricted. Applications may still require a specific EKU."
+                : "Any extended key usage does not guarantee acceptance by applications that require a specific EKU.");
         if (oids.Contains("1.3.6.1.5.5.7.3.8", StringComparer.Ordinal))
             warnings.Add("RFC 3161 time stamping requires a critical, time-stamping-only EKU. MiniCA emits noncritical EKU extensions.");
         string[] known = EkuChoices.SelectMany(choice => EkuOids(choice.Name)).ToArray();

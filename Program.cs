@@ -45,7 +45,7 @@ internal static class Program
             }
 
             if (a.Flag("Interactive"))
-                return Workshop.Run();
+                return CertToolbox.Run();
 
             if (a.Flag("Dump")) return DoDump(a);
             if (a.Flag("Root")) return DoCreate(a, CertRole.Root);
@@ -165,6 +165,7 @@ internal static class Program
             using X509Certificate2 issuer = LoadIssuer(issuerPath, a.Get("IssuerPassword", "IssuerPass"));
             if (!issuer.HasPrivateKey)
                 throw new CaToolException("issuer PFX does not contain a usable private key.");
+            CertificateUsage.ValidateIssuerEkus(issuer, ekuSpec);
 
             req.CertificateExtensions.Add(
                 X509AuthorityKeyIdentifierExtension.CreateFromCertificate(
@@ -215,7 +216,7 @@ internal static class Program
 
     private static void WriteOutputs(X509Certificate2 cert, CertRole role, ArgMap a)
     {
-        string outPath = a.Get("Out", "Output") ?? DefaultOut(role);
+        string outPath = a.Get("Out", "Output") ?? DefaultOut(role, cert.Subject);
         string password = Utils.ResolvePassword(a, confirm: true);
 
         CertificateFiles files = ExportCertificate(cert, outPath, password);
@@ -239,6 +240,9 @@ internal static class Program
 
     internal static CertificateFiles ExportCertificate(X509Certificate2 cert, string outPath, string password)
     {
+        string directory = Path.GetDirectoryName(Path.GetFullPath(outPath))!;
+        if (!Directory.Exists(directory) && CanUseOutputDirectory(directory))
+            Directory.CreateDirectory(directory);
         var pbe = new PbeParameters(PbeEncryptionAlgorithm.Aes256Cbc, HashAlgorithmName.SHA256, 600_000);
         File.WriteAllBytes(outPath, cert.ExportPkcs12(pbe, password));
         string cerPath = Path.ChangeExtension(outPath, ".cer");
@@ -281,11 +285,12 @@ internal static class Program
         return 0;
     }
 
-    internal static void AppendExtension(StringBuilder sb, X509Extension ext)
+    internal static void AppendExtension(StringBuilder sb, X509Extension ext, bool includeOid = true)
     {
         string oid = ext.Oid?.Value ?? "?";
         string name = ext.Oid?.FriendlyName ?? KnownOidName(oid) ?? "Unknown";
-        sb.AppendLine($"  [{oid}] {name}{(ext.Critical ? "  (critical)" : "")}");
+        string oidLabel = includeOid ? $"[{oid}] " : "";
+        sb.AppendLine($"  {oidLabel}{name}{(ext.Critical ? "  (critical)" : "")}");
 
         switch (ext)
         {
@@ -630,21 +635,45 @@ internal static class Program
 
     internal static TimeSpan DefaultLifetime(CertRole role) => role switch
     {
-        CertRole.Root => TimeSpan.FromDays(3653),  // ~10 years
-        CertRole.Subordinate => TimeSpan.FromDays(1826),  // ~5 years
-        _ => TimeSpan.FromDays(397),   // CA/B leaf limit
+        CertRole.Root => TimeSpan.FromDays(730),
+        CertRole.Subordinate => TimeSpan.FromDays(365),
+        _ => TimeSpan.FromDays(90),
     };
 
     internal static X509KeyUsageFlags DefaultKeyUsage(CertRole role, KeyType keyType) => role == CertRole.Leaf
         ? X509KeyUsageFlags.DigitalSignature | (keyType == KeyType.Rsa ? X509KeyUsageFlags.KeyEncipherment : 0)
         : X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign;
 
-    internal static string DefaultOut(CertRole role) => role switch
+    internal const string OutputDirectory = "Certs";
+
+    internal static bool CanUseOutputDirectory(string path)
     {
-        CertRole.Root => "root-ca.pfx",
-        CertRole.Subordinate => "subordinate-ca.pfx",
-        _ => "leaf.pfx",
-    };
+        string fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        return Directory.Exists(fullPath) ||
+            (Path.GetFileName(fullPath) == OutputDirectory &&
+             Directory.Exists(Path.GetDirectoryName(fullPath)) && !File.Exists(fullPath));
+    }
+
+    internal static string DefaultOut(CertRole role, string subject, string directory = OutputDirectory)
+    {
+        string? commonName = Utils.ExtractCn(new X500DistinguishedName(subject));
+        if (string.IsNullOrWhiteSpace(commonName))
+            throw new CaToolException("A subject CN is required to generate an output filename. Specify an output path instead.");
+        char[] invalid = Path.GetInvalidFileNameChars();
+        string name = new(commonName.Where(c => !char.IsWhiteSpace(c))
+            .Select(c => invalid.Contains(c) || c is '/' or '\\' ? '_' : c).ToArray());
+        if (name.StartsWith("CN-", StringComparison.OrdinalIgnoreCase))
+            name = name[3..];
+        if (name.Length == 0)
+            throw new CaToolException("The subject CN is empty after removing CN-. Specify an output path instead.");
+        string kind = role switch
+        {
+            CertRole.Root => "root",
+            CertRole.Subordinate => "intermediate",
+            _ => "leaf",
+        };
+        return Path.Combine(directory, $"{name}.{kind}.pfx");
+    }
 
     // --------------------------------------------------------------------
     //  Key holder

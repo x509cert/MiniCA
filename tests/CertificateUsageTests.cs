@@ -34,6 +34,55 @@ public sealed class CertificateUsageTests
     }
 
     [Theory]
+    [InlineData("", "codeSigning")]
+    [InlineData("any", "codeSigning")]
+    [InlineData("any", "")]
+    [InlineData("1.2.3.4.5", "1.2.3.4.5")]
+    public void IssuerPurposeChecksSupportUnrestrictedAndCustomEkus(string issuerEku, string childEku)
+    {
+        using X509Certificate2 issuer = Program.CreateCertificate(new CertificateOptions
+        {
+            Role = CertRole.Root,
+            Subject = "CN=Issuer Purpose Policy",
+            Days = 30,
+            Eku = issuerEku,
+        });
+        CertificateUsage.ValidateIssuerEkus(issuer, childEku);
+    }
+
+    [Fact]
+    public void IntermediateCheckboxesRequireCorrectingPurposesForbiddenByTheIssuer()
+    {
+        using X509Certificate2 issuer = Program.CreateCertificate(new CertificateOptions
+        {
+            Role = CertRole.Root,
+            Subject = "CN=Client Issuer",
+            Days = 30,
+            Eku = "clientAuth",
+        });
+        using var console = Console();
+        console.Input.PushKey(ConsoleKey.Enter);
+        console.Input.PushKey(ConsoleKey.Enter);
+        console.Input.PushKey(ConsoleKey.Enter);
+        console.Input.PushKey(ConsoleKey.Spacebar);
+        console.Input.PushKey(ConsoleKey.DownArrow);
+        console.Input.PushKey(ConsoleKey.Spacebar);
+        console.Input.PushKey(ConsoleKey.Enter);
+        console.Input.PushKey(ConsoleKey.Enter);
+        console.Input.PushTextWithEnter("y");
+
+        var selected = new CertToolbox(console).ConfigureUsages(new CertificateOptions
+        {
+            Role = CertRole.Subordinate,
+            Eku = "serverAuth",
+        }, issuer);
+
+        Assert.Equal("clientAuth", selected.Eku);
+        Assert.Equal("keyCertSign,crlSign", selected.KeyUsage);
+        Assert.Contains("Issuer EKU restrictions do not permit", console.Output);
+    }
+
+    [Theory]
     [InlineData(2, 0, "", X509KeyUsageFlags.None, "at least one")]
     [InlineData(0, 1, "", X509KeyUsageFlags.DigitalSignature, "CA needs")]
     [InlineData(2, 0, "", X509KeyUsageFlags.KeyCertSign, "leaf cannot")]
@@ -63,7 +112,7 @@ public sealed class CertificateUsageTests
         using var console = Console();
         console.Input.PushKey(ConsoleKey.Enter);
         console.Input.PushKey(ConsoleKey.Enter);
-        var selected = new Workshop(console).ConfigureUsages(new CertificateOptions
+        var selected = new CertToolbox(console).ConfigureUsages(new CertificateOptions
         {
             Role = CertRole.Leaf,
             KeyType = KeyType.Rsa,
@@ -78,7 +127,7 @@ public sealed class CertificateUsageTests
         none.Input.PushKey(ConsoleKey.Spacebar);
         none.Input.PushKey(ConsoleKey.Enter);
         none.Input.PushKey(ConsoleKey.Enter);
-        var withoutEku = new Workshop(none).ConfigureUsages(new CertificateOptions
+        var withoutEku = new CertToolbox(none).ConfigureUsages(new CertificateOptions
         {
             Role = CertRole.Leaf,
             KeyType = KeyType.Rsa,
@@ -103,7 +152,7 @@ public sealed class CertificateUsageTests
         console.Input.PushKey(ConsoleKey.Enter);
         console.Input.PushKey(ConsoleKey.Enter);
         console.Input.PushKey(ConsoleKey.Enter);
-        var selected = new Workshop(console).ConfigureUsages(new CertificateOptions
+        var selected = new CertToolbox(console).ConfigureUsages(new CertificateOptions
         {
             Role = CertRole.Leaf,
             KeyType = KeyType.Rsa,
@@ -135,7 +184,7 @@ public sealed class CertificateUsageTests
                 Days = 40,
             });
             Program.ExportCertificate(issuer, issuerPath, password);
-            var options = new Workshop(console).ConfigureUsages(new CertificateOptions
+            var options = new CertToolbox(console).ConfigureUsages(new CertificateOptions
             {
                 Role = CertRole.Leaf,
                 KeyType = KeyType.Rsa,
@@ -172,7 +221,7 @@ public sealed class CertificateUsageTests
         console.Input.PushTextWithEnter("1.2.3.4.5");
         console.Input.PushKey(ConsoleKey.Enter);
         console.Input.PushTextWithEnter("y");
-        var selected = new Workshop(console).ConfigureUsages(new CertificateOptions
+        var selected = new CertToolbox(console).ConfigureUsages(new CertificateOptions
         {
             Role = CertRole.Leaf,
             KeyType = KeyType.Ecc,
@@ -191,7 +240,7 @@ public sealed class CertificateUsageTests
         for (int i = 0; i < 9; i++) console.Input.PushKey(ConsoleKey.DownArrow);
         console.Input.PushKey(ConsoleKey.Spacebar);
         console.Input.PushKey(ConsoleKey.Enter);
-        Assert.Throws<OperationCanceledException>(() => new Workshop(console).ConfigureUsages(new CertificateOptions()));
+        Assert.Throws<OperationCanceledException>(() => new CertToolbox(console).ConfigureUsages(new CertificateOptions()));
     }
 
     private static TestConsole Console()
