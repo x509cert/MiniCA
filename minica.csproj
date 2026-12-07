@@ -12,5 +12,13 @@
     <!-- Opt in to .NET 10 experimental post-quantum crypto APIs (ML-DSA / ML-KEM / SLH-DSA). -->
     <NoWarn>$(NoWarn);SYSLIB5006</NoWarn>
   </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Remove="_scratch_mldsa\**;tests\**" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Spectre.Console" Version="0.57.2" />
+  </ItemGroup>
  
 </Project>

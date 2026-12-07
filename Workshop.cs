@@ -1,0 +1,622 @@
+using System;
+using System.Collections.Generic;
+using System.Formats.Asn1;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using Spectre.Console;
+
+namespace MiniCa;
+
+internal sealed class Workshop(IAnsiConsole console)
+{
+    private const string Cancel = "Cancel wizard";
+    private const string Continue = "Continue";
+    private readonly IAnsiConsole _console = console;
+
+    public static int Run()
+    {
+        if (Console.IsInputRedirected || Console.IsOutputRedirected ||
+            !AnsiConsole.Profile.Capabilities.Interactive)
+            throw new CaToolException("-Interactive needs an interactive terminal. Use -Help for scriptable commands.");
+        return new Workshop(AnsiConsole.Console).RunLoop();
+    }
+
+    internal int RunLoop()
+    {
+        _console.Write(new FigletText("MiniCA").Color(Color.Cyan1));
+        _console.Write(new Rule("[bold cyan]Certificate Workshop[/]").LeftJustified());
+        _console.MarkupLine("[grey]Test certificates, made easy. No trust-store changes are made.[/]");
+        _console.MarkupLine("[grey]Type /back at any text prompt to cancel. Ctrl+C exits.[/]");
+        _console.MarkupLine(MLDsa.IsSupported
+            ? "[green]RSA / ECDSA / ML-DSA (post-quantum) available[/]"
+            : "[grey]RSA / ECDSA available; ML-DSA (post-quantum) is unavailable on this platform.[/]");
+
+        while (true)
+        {
+            _console.WriteLine();
+            string action = Choose("What would you like to make?", [
+                "Create a root CA", "Create an issuing CA", "Issue a leaf certificate",
+                "Build a complete test chain", "Inspect a certificate", "Exit",
+            ]);
+            try
+            {
+                switch (action)
+                {
+                    case "Create a root CA": Create(CertRole.Root); break;
+                    case "Create an issuing CA": Create(CertRole.Subordinate); break;
+                    case "Issue a leaf certificate": Create(CertRole.Leaf); break;
+                    case "Build a complete test chain": CreateChain(); break;
+                    case "Inspect a certificate": Inspect(); break;
+                    default:
+                        _console.MarkupLine("[cyan]Workshop closed.[/]");
+                        return 0;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                _console.MarkupLine("[grey]Cancelled. Back at the workshop.[/]");
+            }
+            catch (Exception ex) when (ex is CaToolException or CryptographicException or
+                IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                _console.Write(new Panel(new Text(ex.Message, new Style(Color.Red)))
+                    .Header("[red]Operation failed[/]").Border(BoxBorder.Rounded));
+                _console.MarkupLine("[grey]Any files already written are left in place. Check the output paths before retrying.[/]");
+            }
+        }
+    }
+
+    private void Create(CertRole role)
+    {
+        Step("1. Shape your certificate");
+        string? issuerPath = role == CertRole.Root ? null : PickFile("Choose an issuer PFX", "*.pfx", "*.p12");
+        string? issuerPassword = role == CertRole.Root ? null : Password(confirm: false, label: "Issuer passphrase");
+        using X509Certificate2? issuer = issuerPath is null ? null : OpenIssuer(issuerPath, issuerPassword!, role);
+        // The loaded key is used only to validate the issuer; signing reloads it through the shared engine.
+        var options = new CertificateOptions
+        {
+            Role = role,
+            Subject = Program.DefaultSubject(role),
+            Days = (int)Program.DefaultLifetime(role).TotalDays,
+            OutputPath = Program.DefaultOut(role),
+            IssuerPath = role == CertRole.Root ? null : issuerPath,
+            IssuerPassword = role == CertRole.Root ? null : issuerPassword,
+        };
+
+        if (role == CertRole.Leaf)
+        {
+            string preset = Choose("Start with a preset", [
+                "Localhost HTTPS", "TLS server", "TLS client", "Custom leaf", Cancel,
+            ]);
+            options = options with
+            {
+                Eku = preset switch { "TLS server" or "Localhost HTTPS" => "serverAuth", "TLS client" => "clientAuth", _ => null },
+                DnsNames = preset == "Localhost HTTPS" ? "localhost" : null,
+                IpAddresses = preset == "Localhost HTTPS" ? "127.0.0.1,::1" : null,
+                OutputPath = preset == "Localhost HTTPS" ? "localhost.pfx" : options.OutputPath,
+            };
+        }
+
+        options = options with { Subject = Ask("Subject distinguished name", options.Subject, ValidateSubject) };
+        options = ConfigureKey(options, issuer is null || IsMlDsa(issuer));
+        options = options with
+        {
+            KeyUsage = string.Join(",", CertificateUsage.KuNames(CertificateUsage.Suggest(
+                role, options.KeyType, options.Eku ?? (role == CertRole.Leaf ? "serverAuth,clientAuth" : "")))),
+        };
+        int maximumDays = issuer is null ? int.MaxValue : IssuerLifetimeDays(issuer);
+        options = options with
+        {
+            Days = AskDays(Math.Min(options.Days, maximumDays), maximumDays),
+        };
+        if (role == CertRole.Leaf)
+        {
+            options = options with
+            {
+                DnsNames = Ask("DNS names (comma-separated; blank uses a hostname-like CN)", options.DnsNames, ValidateDns, optional: true),
+                IpAddresses = Ask("IP addresses (comma-separated; optional)", options.IpAddresses, ValidateIps, optional: true),
+            };
+        }
+
+        ShowKeyUsage(CertificateUsage.EffectiveKeyUsage(options), "Key usage if you make no changes");
+        if (role == CertRole.Root)
+        {
+            _console.MarkupLine("[grey]Root CAs have no EKU restriction by default.[/]");
+            if (Confirm("Choose EKU restrictions and key usages for this root CA?", defaultValue: false))
+                options = ConfigureUsages(options);
+        }
+        if (Confirm("Configure advanced extensions?", defaultValue: false))
+            options = ConfigureExtensions(options, configureUsages: role != CertRole.Root);
+        options = options with { OutputPath = Ask("Output private-key file (.pfx or .p12)", options.OutputPath, ValidateOutput) };
+        ValidateDestinations([options]);
+
+        Step("2. Review");
+        Review(options);
+        if (!Confirm("Create this certificate?", defaultValue: false)) return;
+        ConfirmReplacement([options]);
+        string password = Password(confirm: true);
+
+        Step("3. Bring it to life");
+        CertificateFiles files = Generate(options, password, "Generating key, signing, and protecting your private key...");
+        Success(files);
+    }
+
+    private X509Certificate2 OpenIssuer(string path, string password, CertRole role)
+    {
+        X509Certificate2 issuer = Program.LoadIssuer(path, password);
+        try
+        {
+            if (!issuer.HasPrivateKey)
+                throw new CaToolException("The issuer does not contain a private key.");
+            var constraints = issuer.Extensions.OfType<X509BasicConstraintsExtension>().FirstOrDefault();
+            if (constraints?.CertificateAuthority != true)
+                throw new CaToolException("Choose a CA certificate, not a leaf certificate.");
+            if (role == CertRole.Subordinate && constraints.HasPathLengthConstraint && constraints.PathLengthConstraint == 0)
+                throw new CaToolException("This issuer's path length permits leaf certificates only.");
+            var usage = issuer.Extensions.OfType<X509KeyUsageExtension>().FirstOrDefault();
+            if (usage is not null && !usage.KeyUsages.HasFlag(X509KeyUsageFlags.KeyCertSign))
+                throw new CaToolException("The issuer's key usage does not permit certificate signing.");
+            if (issuer.NotBefore.ToUniversalTime() > DateTime.UtcNow || IssuerLifetimeDays(issuer) < 1)
+                throw new CaToolException("Choose an issuer that is valid now and has at least one day remaining.");
+            if (IsMlDsa(issuer) && !MLDsa.IsSupported)
+                throw new CaToolException("This platform cannot use the selected ML-DSA issuer.");
+            _console.Write(new Panel(new Text($"{issuer.Subject}\n{Program.DescribePublicKey(issuer)}\nExpires {issuer.NotAfter.ToUniversalTime():u}"))
+                .Header("[cyan]Signing with[/]").Border(BoxBorder.Rounded));
+            return issuer;
+        }
+        catch
+        {
+            issuer.Dispose();
+            throw;
+        }
+    }
+
+    internal CertificateOptions ConfigureKey(CertificateOptions options, bool allowMlDsa)
+    {
+        const string recommended = "ML-DSA (post-quantum, recommended)";
+        var choices = new List<string>();
+        if (allowMlDsa && MLDsa.IsSupported) choices.Add(recommended);
+        choices.AddRange(["ECDSA", "RSA"]);
+        choices.Add(Cancel);
+        string key = Choose("Subject key algorithm", choices);
+        if (key == "RSA")
+            return options with
+            {
+                KeyType = KeyType.Rsa,
+                KeySize = int.Parse(Choose("RSA key size", ["3072", "2048", "4096", Cancel]), CultureInfo.InvariantCulture),
+            };
+        if (key == recommended)
+            return options with
+            {
+                KeyType = KeyType.MlDsa,
+                MlDsaLevel = int.Parse(Choose("ML-DSA security level", ["65", "44", "87", Cancel]), CultureInfo.InvariantCulture),
+            };
+        return options with
+        {
+            KeyType = KeyType.Ecc,
+            Curve = Choose("ECDSA curve", ["nistP384", "nistP256", "nistP521", Cancel]),
+        };
+    }
+
+    private CertificateOptions ConfigureExtensions(CertificateOptions options, bool configureUsages)
+    {
+        if (options.Role != CertRole.Leaf)
+        {
+            string length = Ask("CA path length (blank = unconstrained; 0 = leaf signing only)",
+                options.PathLength?.ToString(CultureInfo.InvariantCulture),
+                s => int.TryParse(s, out int n) && n >= 0 ? ValidationResult.Success() :
+                    ValidationResult.Error("Enter a nonnegative integer."), optional: true);
+            options = options with { PathLength = length.Length == 0 ? null : int.Parse(length, CultureInfo.InvariantCulture) };
+        }
+        if (configureUsages) options = ConfigureUsages(options);
+        return options with
+        {
+            Cdp = NullIfEmpty(Ask("CRL distribution URI (optional)", options.Cdp,
+                s => Uri.TryCreate(s, UriKind.Absolute, out _) && s.All(c => c <= 127)
+                    ? ValidationResult.Success() : ValidationResult.Error("Enter an absolute ASCII URI."), optional: true)),
+        };
+    }
+
+    internal CertificateOptions ConfigureUsages(CertificateOptions options)
+    {
+        const string custom = "Custom OIDs...";
+        while (true)
+        {
+            string[] currentOids = CertificateUsage.EkuOids(options.Eku ??
+                (options.Role == CertRole.Leaf ? "serverAuth,clientAuth" : ""));
+            string[] knownOids = CertificateUsage.EkuChoices.SelectMany(choice => CertificateUsage.EkuOids(choice.Name)).ToArray();
+            string[] customOids = currentOids.Except(knownOids, StringComparer.Ordinal).ToArray();
+            string[] defaults = CertificateUsage.EkuChoices
+                .Where(choice => currentOids.Contains(CertificateUsage.EkuOids(choice.Name)[0], StringComparer.Ordinal))
+                .Select(choice => choice.Name).Concat(customOids.Length > 0 ? [custom] : Array.Empty<string>()).ToArray();
+            _console.MarkupLine(options.Role == CertRole.Root
+                ? "[grey]Leave all EKUs unchecked for a general-purpose root. Selecting EKUs can restrict descendant certificates.[/]"
+                : "[grey]No EKUs checked = no EKU extension. Preset purposes are already checked.[/]");
+            string[] selectedEkus = Checkboxes(options.Role == CertRole.Root
+                    ? "Root CA EKU restrictions (optional)"
+                    : "Extended key usage - what will this certificate do?",
+                CertificateUsage.EkuChoices.Select(choice => choice.Name).Concat([custom]).ToArray(),
+                defaults, name =>
+                {
+                    var choice = CertificateUsage.EkuChoices.FirstOrDefault(choice => choice.Name == name);
+                    return choice.Label is null ? name : $"{choice.Label} ({name})";
+                });
+            var ekus = selectedEkus.Where(name => name != custom).ToList();
+            if (selectedEkus.Contains(custom))
+            {
+                string input = Ask("Custom EKU OIDs (comma-separated)", string.Join(",", customOids),
+                    value => Validate(() =>
+                    {
+                        string[] oids = Utils.SplitList(value).ToArray();
+                        if (oids.Length == 0) throw new CaToolException("Enter at least one OID.");
+                        var writer = new AsnWriter(AsnEncodingRules.DER);
+                        foreach (string oid in oids) writer.WriteObjectIdentifier(oid);
+                    }));
+                var selectedOids = new HashSet<string>(CertificateUsage.EkuOids(string.Join(",", ekus)), StringComparer.Ordinal);
+                foreach (string oid in Utils.SplitList(input))
+                    if (selectedOids.Add(oid)) ekus.Add(oid);
+            }
+            string eku = string.Join(",", ekus);
+            X509KeyUsageFlags suggested = CertificateUsage.Suggest(options.Role, options.KeyType, eku);
+            ShowKeyUsage(suggested, "Default key usage - leave the checked selections unchanged to use this");
+            string[] selectedKus = Checkboxes("Key usage - suggested defaults are checked; adjust if needed",
+                CertificateUsage.KuChoices.Select(choice => choice.Name).ToArray(),
+                CertificateUsage.KuNames(suggested), name =>
+                {
+                    var choice = CertificateUsage.KuChoices.FirstOrDefault(choice => choice.Name == name);
+                    return choice.Label is null ? name : $"{choice.Label} ({name})";
+                });
+            string ku = string.Join(",", selectedKus);
+            var check = CertificateUsage.Check(options.Role, options.KeyType, eku, Program.ParseKeyUsage(ku));
+            if (check.Errors.Count > 0)
+            {
+                _console.Write(new Panel(new Text(string.Join(Environment.NewLine, check.Errors), new Style(Color.Red)))
+                    .Header("[red]KU / EKU conflicts[/]").Border(BoxBorder.Rounded));
+                options = options with { Eku = eku };
+                Choose("Resolve the conflicts before creating the certificate", ["Edit EKU and KU selections", Cancel]);
+                continue;
+            }
+            if (check.Warnings.Count > 0)
+            {
+                _console.Write(new Panel(new Text(string.Join(Environment.NewLine, check.Warnings), new Style(Color.Yellow)))
+                    .Header("[yellow]KU / EKU notes[/]").Border(BoxBorder.Rounded));
+                if (!Confirm("Accept these KU / EKU notes?", defaultValue: false))
+                {
+                    options = options with { Eku = eku };
+                    continue;
+                }
+            }
+            _console.MarkupLine(check.Warnings.Count == 0
+                ? "[green]KU / EKU sanity check passed.[/]"
+                : "[yellow]KU / EKU selection accepted with notes.[/]");
+            return options with { Eku = eku, KeyUsage = ku };
+        }
+    }
+
+    private string[] Checkboxes(string title, string[] choices, string[] defaults, Func<string, string> label)
+    {
+        var prompt = new MultiSelectionPrompt<string>().Title("[bold cyan]" + Markup.Escape(title) + "[/]")
+            .NotRequired().PageSize(12).UseConverter(name => Markup.Escape(label(name))).AddChoices(choices)
+            .AddChoices([Continue, Cancel])
+            .InstructionsText("[grey]Up/down: move. Space: toggle. Enter: Continue. Check Cancel wizard to cancel.[/]");
+        foreach (string choice in defaults) prompt.Select(choice);
+        string[] selected = _console.Prompt(prompt).ToArray();
+        if (selected.Contains(Cancel)) throw new OperationCanceledException();
+        return selected.Where(choice => choice != Continue).ToArray();
+    }
+
+    private void ShowKeyUsage(X509KeyUsageFlags flags, string title) =>
+        _console.Write(new Panel(new Text(CertificateUsage.DescribeKeyUsage(flags)))
+            .Header("[cyan]" + Markup.Escape(title) + "[/]").Border(BoxBorder.Rounded));
+
+    private void CreateChain()
+    {
+        Step("1. Plan a complete chain");
+        _console.MarkupLine("[grey]One wizard, three certificates: root CA -> issuing CA -> leaf.[/]");
+        string directory = Ask("Output directory (must exist)", ".", s => Directory.Exists(s)
+            ? ValidationResult.Success() : ValidationResult.Error("Choose an existing directory."));
+        string name = Ask("CA name", "MiniCA Test", s => Validate(() => new X500DistinguishedName("CN=" + s)));
+        string hostname = Ask("Leaf DNS name", "localhost", ValidateDns);
+        if (Utils.SplitList(hostname).Count() != 1)
+            throw new CaToolException("Enter one DNS name for the chain's leaf certificate.");
+        var root = ConfigureKey(new CertificateOptions
+        {
+            Role = CertRole.Root,
+            Subject = "CN=" + name + " Root CA",
+            Days = (int)Program.DefaultLifetime(CertRole.Root).TotalDays,
+            OutputPath = Path.Combine(directory, "root-ca.pfx"),
+        }, allowMlDsa: true);
+        // One algorithm profile keeps all three signatures compatible, including ML-DSA.
+        var subordinate = root with
+        {
+            Role = CertRole.Subordinate,
+            Subject = "CN=" + name + " Issuing CA",
+            Days = (int)Program.DefaultLifetime(CertRole.Subordinate).TotalDays,
+            OutputPath = Path.Combine(directory, "subordinate-ca.pfx"),
+            IssuerPath = root.OutputPath,
+            PathLength = 0,
+        };
+        var leaf = root with
+        {
+            Role = CertRole.Leaf,
+            Subject = "CN=" + hostname,
+            DnsNames = hostname,
+            Eku = "serverAuth",
+            IpAddresses = hostname == "localhost" ? "127.0.0.1,::1" : null,
+            Days = (int)Program.DefaultLifetime(CertRole.Leaf).TotalDays,
+            OutputPath = Path.Combine(directory, "leaf.pfx"),
+            IssuerPath = subordinate.OutputPath,
+        };
+        CertificateOptions[] chain = [root, subordinate, leaf];
+        ValidateDestinations(chain);
+        Step("2. Review");
+        foreach (CertificateOptions options in chain) Review(options);
+        _console.MarkupLine("[grey]One passphrase will protect all three PFX files. Each also gets a public .cer file.[/]");
+        if (!Confirm("Build this chain?", defaultValue: false)) return;
+        ConfirmReplacement(chain);
+        string password = Password(confirm: true);
+        Step("3. Build");
+        for (int i = 0; i < chain.Length; i++)
+        {
+            CertificateOptions options = chain[i] with { IssuerPassword = i == 0 ? null : password };
+            CertificateFiles files = Generate(options, password, $"[{i + 1}/3] Creating {options.Role} certificate...");
+            Success(files);
+        }
+        var tree = new Tree("[bold green]Your test chain[/]");
+        tree.AddNode(new Text(root.Subject)).AddNode(new Text(subordinate.Subject)).AddNode(new Text(leaf.Subject));
+        _console.Write(tree);
+        _console.MarkupLine("[grey]Files created only; the root has not been installed in any trust store.[/]");
+    }
+
+    internal CertificateFiles Generate(CertificateOptions options, string password, string status)
+    {
+        return _console.Status().Spinner(Spinner.Known.Dots).Start(Markup.Escape(status), _ =>
+        {
+            using X509Certificate2 certificate = Program.CreateCertificate(options);
+            return Program.ExportCertificate(certificate, options.OutputPath, password);
+        });
+    }
+
+    private void Inspect()
+    {
+        string path = PickFile("Choose a certificate or PFX", "*.cer", "*.crt", "*.pem", "*.pfx", "*.p12");
+        byte[] raw = File.ReadAllBytes(path);
+        bool isPem = Encoding.UTF8.GetString(raw).Contains("-----BEGIN CERTIFICATE-----", StringComparison.Ordinal);
+        bool isPfx = Path.GetExtension(path).ToLowerInvariant() is ".pfx" or ".p12" ||
+            (!isPem && X509Certificate2.GetCertContentType(raw) == X509ContentType.Pkcs12);
+        string password = isPfx
+            ? Password(confirm: false, label: "PFX passphrase (blank if none)", allowEmpty: true)
+            : "";
+        using X509Certificate2 cert = Program.LoadAny(path, ArgMap.Parse(["-Password", password]));
+        ShowCertificate(cert, path);
+    }
+
+    internal void ShowCertificate(X509Certificate2 cert, string path)
+    {
+        DateTime now = DateTime.UtcNow;
+        string state = cert.NotBefore.ToUniversalTime() > now ? "Not yet valid" :
+            cert.NotAfter.ToUniversalTime() <= now ? "Expired" : "Within validity period";
+        Color color = state == "Within validity period" ? Color.Green : Color.Yellow;
+        _console.Write(new Panel(new Text($"{cert.Subject}\n{state}", new Style(color)))
+            .Header("[cyan]Certificate inspector[/]").Border(BoxBorder.Rounded));
+        var identity = Details();
+        Row(identity, "File", Path.GetFullPath(path));
+        Row(identity, "Subject", cert.Subject);
+        Row(identity, "Issuer", cert.Issuer);
+        Row(identity, "Self-issued", string.Equals(cert.Subject, cert.Issuer, StringComparison.Ordinal) ? "Yes" : "No");
+        Row(identity, "Serial", cert.SerialNumber);
+        Row(identity, "Version", "v" + cert.Version);
+        Row(identity, "Valid from (UTC)", cert.NotBefore.ToUniversalTime().ToString("u"));
+        Row(identity, "Valid until (UTC)", cert.NotAfter.ToUniversalTime().ToString("u"));
+        _console.Write(identity);
+        var keys = Details();
+        Row(keys, "Public key", Program.DescribePublicKey(cert));
+        Row(keys, "Signature", Program.Describe(cert.SignatureAlgorithm));
+        Row(keys, "Private key", cert.HasPrivateKey ? "Present" : "Not present");
+        Row(keys, "SHA-256", cert.GetCertHashString(HashAlgorithmName.SHA256));
+        Row(keys, "SHA-1", cert.Thumbprint);
+        _console.Write(new Panel(keys).Header("[cyan]Keys & fingerprints[/]").Border(BoxBorder.Rounded));
+        var extensions = new Table().Border(TableBorder.Rounded).AddColumn("Extension").AddColumn("Details");
+        foreach (X509Extension extension in cert.Extensions)
+        {
+            var description = new StringBuilder();
+            Program.AppendExtension(description, extension);
+            extensions.AddRow(new Text(extension.Oid?.Value ?? "?"), new Text(description.ToString().TrimEnd()));
+        }
+        _console.Write(extensions);
+        _console.MarkupLine("[grey]Inspection does not verify trust, signatures, or revocation.[/]");
+    }
+
+    internal void Review(CertificateOptions options)
+    {
+        var table = Details();
+        Row(table, "Role", options.Role.ToString());
+        Row(table, "Subject", options.Subject);
+        Row(table, "Key", options.KeyType switch
+        {
+            KeyType.Rsa => $"RSA {options.KeySize}-bit",
+            KeyType.Ecc => $"ECDSA {options.Curve}",
+            _ => $"ML-DSA-{options.MlDsaLevel} (post-quantum)",
+        });
+        Row(table, "Lifetime", $"{options.Days} days (backdated one hour)");
+        Row(table, "Issuer", options.IssuerPath ?? "Self-signed");
+        if (options.Role == CertRole.Leaf)
+        {
+            Row(table, "DNS SANs", string.IsNullOrEmpty(options.DnsNames) ? "Hostname-like CN, if present" : options.DnsNames);
+            Row(table, "IP SANs", options.IpAddresses ?? "None");
+        }
+        Row(table, "Key usage", CertificateUsage.DescribeKeyUsage(CertificateUsage.EffectiveKeyUsage(options)));
+        Row(table, "EKU", options.Eku is "" ? "None (no EKU extension)" :
+            options.Eku ?? (options.Role == CertRole.Leaf ? "serverAuth,clientAuth" : "None"));
+        if (options.Role != CertRole.Leaf) Row(table, "Path length", options.PathLength?.ToString() ?? "Unconstrained");
+        if (options.Cdp is not null) Row(table, "CRL distribution", options.Cdp);
+        Row(table, "Private key", Path.GetFullPath(options.OutputPath));
+        Row(table, "Public certificate", Path.GetFullPath(Path.ChangeExtension(options.OutputPath, ".cer")));
+        _console.Write(new Panel(table).Header("[cyan]Ready to create[/]").Border(BoxBorder.Rounded));
+        _console.Write(new Panel(new Text(options.CommandLine))
+            .Header("[grey]Equivalent PowerShell command (passwords prompted)[/]").Border(BoxBorder.Rounded));
+    }
+
+    private void Success(CertificateFiles files)
+    {
+        _console.Write(new Panel(new Text($"Private key: {files.PfxPath}\nPublic certificate: {files.CerPath}"))
+            .Header("[bold green]Certificate created[/]").Border(BoxBorder.Rounded).BorderColor(Color.Green));
+    }
+
+    internal static void ValidateDestinations(IReadOnlyList<CertificateOptions> options)
+    {
+        var comparison = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
+        var destinations = new HashSet<string>(comparison);
+        foreach (CertificateOptions option in options)
+        {
+            string pfx = Path.GetFullPath(option.OutputPath);
+            string cer = Path.ChangeExtension(pfx, ".cer");
+            ValidationResult validation = ValidateOutput(pfx);
+            if (!validation.Successful) throw new CaToolException(validation.Message ?? "Invalid output path.");
+            if (!destinations.Add(pfx) || !destinations.Add(cer))
+                throw new CaToolException("Output paths overlap. Choose different filenames.");
+        }
+        // Chain issuers are intentional dependencies; external issuers must never be overwritten.
+        foreach (CertificateOptions option in options)
+        {
+            if (option.IssuerPath is not string issuer) continue;
+            string fullIssuer = Path.GetFullPath(issuer);
+            bool generatedIssuer = options.Any(other => !ReferenceEquals(other, option) &&
+                comparison.Equals(Path.GetFullPath(other.OutputPath), fullIssuer));
+            if (!generatedIssuer && destinations.Contains(fullIssuer))
+                throw new CaToolException("Output would overwrite the issuer. Choose a different filename.");
+        }
+    }
+
+    private void ConfirmReplacement(IReadOnlyList<CertificateOptions> options)
+    {
+        string[] existing = options.SelectMany(o => new[] { o.OutputPath, Path.ChangeExtension(o.OutputPath, ".cer") })
+            .Where(File.Exists).Select(Path.GetFullPath).ToArray();
+        if (existing.Length == 0) return;
+        _console.Write(new Panel(new Text(string.Join(Environment.NewLine, existing)))
+            .Header("[yellow]These files already exist[/]").Border(BoxBorder.Rounded));
+        if (!Confirm("Replace all listed files?", defaultValue: false)) throw new OperationCanceledException();
+    }
+
+    private string PickFile(string title, params string[] patterns)
+    {
+        string[] files = patterns.SelectMany(p => Directory.EnumerateFiles(".", p))
+            .Distinct().OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToArray();
+        var choices = files.Concat(["Enter a path...", Cancel]).ToArray();
+        string chosen = Choose(title, choices);
+        return chosen == "Enter a path..."
+            ? Ask("File path", validate: s => File.Exists(s) ? ValidationResult.Success() : ValidationResult.Error("File not found."))
+            : chosen;
+    }
+
+    private string Choose(string title, IEnumerable<string> choices)
+    {
+        string choice = _console.Prompt(new SelectionPrompt<string>().Title("[bold cyan]" + Markup.Escape(title) + "[/]")
+            .PageSize(10).UseConverter(Markup.Escape).AddChoices(choices)
+            .HighlightStyle(new Style(Color.Cyan1)));
+        if (choice == Cancel) throw new OperationCanceledException();
+        return choice;
+    }
+
+    private bool Confirm(string title, bool defaultValue) =>
+        _console.Prompt(new ConfirmationPrompt(Markup.Escape(title)) { DefaultValue = defaultValue });
+
+    private string Ask(string title, string? defaultValue = null, Func<string, ValidationResult>? validate = null,
+        bool optional = false, bool secret = false)
+    {
+        var prompt = new TextPrompt<string>("[cyan]" + Markup.Escape(title) + "[/]");
+        if (optional) prompt.AllowEmpty();
+        if (!string.IsNullOrEmpty(defaultValue)) prompt.DefaultValue(defaultValue);
+        if (secret) prompt.Secret();
+        prompt.Validate(value =>
+        {
+            string input = secret ? value : value.Trim();
+            if (input == "/back" || (optional && input.Length == 0)) return ValidationResult.Success();
+            if (input.Length == 0) return ValidationResult.Error("A value is required.");
+            return validate?.Invoke(input) ?? ValidationResult.Success();
+        });
+        string answer = _console.Prompt(prompt);
+        if (!secret) answer = answer.Trim();
+        if (answer == "/back") throw new OperationCanceledException();
+        return answer;
+    }
+
+    private string Password(bool confirm, string label = "Passphrase to protect the private key", bool allowEmpty = false)
+    {
+        while (true)
+        {
+            string password = Ask(label, secret: true, optional: allowEmpty);
+            if (!confirm || string.Equals(password, Ask("Confirm passphrase", secret: true), StringComparison.Ordinal))
+                return password;
+            _console.MarkupLine("[red]Passphrases do not match. Try again.[/]");
+        }
+    }
+
+    private int AskDays(int defaultDays, int maximum) =>
+        int.Parse(Ask("Lifetime in days", defaultDays.ToString(CultureInfo.InvariantCulture),
+            s => int.TryParse(s, out int days) && days > 0 && days <= maximum && days <= 2_900_000
+                ? ValidationResult.Success()
+                : ValidationResult.Error($"Enter 1 to {Math.Min(maximum, 2_900_000)} days; the certificate must not outlive its issuer.")),
+            CultureInfo.InvariantCulture);
+
+    private void Step(string title) =>
+        _console.Write(new Rule("[bold cyan]" + Markup.Escape(title) + "[/]").LeftJustified());
+
+    private static Table Details() => new Table().Border(TableBorder.None).HideHeaders().AddColumn("Field").AddColumn("Value");
+    private static void Row(Table table, string field, string value) =>
+        table.AddRow(new Text(field, new Style(Color.Grey)), new Text(value));
+    private static string? NullIfEmpty(string value) => value.Length == 0 ? null : value;
+    private static bool IsMlDsa(X509Certificate2 cert) => Program.MlDsaName(cert.PublicKey.Oid.Value ?? "") is not null;
+    private static int IssuerLifetimeDays(X509Certificate2 cert) =>
+        (int)Math.Floor((cert.NotAfter.ToUniversalTime() - DateTime.UtcNow.AddHours(-1)).TotalDays);
+
+    private static ValidationResult ValidateSubject(string value) =>
+        Validate(() => new X500DistinguishedName(value));
+
+    private static ValidationResult ValidateDns(string value) => Validate(() =>
+    {
+        string[] names = Utils.SplitList(value).ToArray();
+        if (names.Length == 0) throw new CaToolException("Enter at least one DNS name.");
+        var builder = new SubjectAlternativeNameBuilder();
+        foreach (string name in names) builder.AddDnsName(name);
+        builder.Build();
+    });
+
+    private static ValidationResult ValidateIps(string value) => Utils.SplitList(value).Any() &&
+        Utils.SplitList(value).All(s => IPAddress.TryParse(s, out _))
+        ? ValidationResult.Success() : ValidationResult.Error("Enter valid IPv4 or IPv6 addresses, separated by commas.");
+
+    internal static ValidationResult ValidateOutput(string value)
+    {
+        return Validate(() =>
+        {
+            if (Path.GetExtension(value).ToLowerInvariant() is not (".pfx" or ".p12"))
+                throw new CaToolException("Use a .pfx or .p12 filename; a separate .cer file will also be written.");
+            string path = Path.GetFullPath(value);
+            if (Path.GetFileName(path).IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+                throw new CaToolException("The output filename contains invalid characters.");
+            if (!Directory.Exists(Path.GetDirectoryName(path)))
+                throw new CaToolException("The output directory does not exist.");
+            if (Directory.Exists(path) || Directory.Exists(Path.ChangeExtension(path, ".cer")))
+                throw new CaToolException("An output path names a directory. Choose a different filename.");
+        });
+    }
+
+    private static ValidationResult Validate(Action action)
+    {
+        try
+        {
+            action();
+            return ValidationResult.Success();
+        }
+        catch (Exception ex) when (ex is CaToolException or ArgumentException or CryptographicException or NotSupportedException)
+        {
+            return ValidationResult.Error(Markup.Escape(ex.Message));
+        }
+    }
+}

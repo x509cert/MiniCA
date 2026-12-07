@@ -104,6 +104,7 @@ internal static class Utils
               minica -Subord -Issuer <ca.pfx> [options]
               minica -Leaf   -Issuer <ca.pfx> [options]
               minica -Dump   <file | -In <file>>
+              minica -Interactive                    guided certificate workshop
 
             KEY OPTIONS
               -KeyType   RSA | ECC | ML-DSA           (default: ECC)
@@ -137,6 +138,21 @@ internal static class Utils
               minica -Leaf -Issuer sub.pfx -Subject "CN=test.local" -Dns test.local,www.test.local \
                      -Cdp http://crl.test.local/sub.crl -Out leaf.pfx
               minica -Dump leaf.pfx
+
+            ML-DSA EXAMPLES (post-quantum, FIPS 204)
+              # Self-signed root CA at each security level (44 / 65 / 87)
+              minica -Root -KeyType ML-DSA -MLDsaLevel 44 -Subject "CN=PQ Root CA 44" -Out root44.pfx
+              minica -Root -KeyType ML-DSA -MLDsaLevel 65 -Subject "CN=PQ Root CA 65" -Out root65.pfx
+              minica -Root -KeyType ML-DSA -MLDsaLevel 87 -Subject "CN=PQ Root CA 87" -Out root87.pfx
+
+              # Full post-quantum chain: root -> subordinate -> leaf
+              # NOTE: an ML-DSA certificate can only be signed by an ML-DSA issuer.
+              minica -Root   -KeyType ML-DSA -MLDsaLevel 87 -Subject "CN=PQ Root CA"     -Out root.pfx
+              minica -Subord -KeyType ML-DSA -MLDsaLevel 65 -Issuer root.pfx -Subject "CN=PQ Issuing CA" -Out sub.pfx
+              minica -Leaf   -KeyType ML-DSA -MLDsaLevel 65 -Issuer sub.pfx  -Subject "CN=test.local" -Dns test.local -Out leaf.pfx
+
+              # Confirm the algorithm on any output (look for "ML-DSA-65")
+              minica -Dump leaf.pfx
             """);
     }
 }
@@ -149,7 +165,7 @@ internal sealed class ArgMap
 {
     private static readonly FrozenSet<string> BoolFlags = new string[]
     {
-        "Root", "Subord", "Subordinate", "Leaf", "End", "Dump", "Help", "h", "?",
+        "Root", "Subord", "Subordinate", "Leaf", "End", "Dump", "Help", "h", "?", "Interactive",
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
     private readonly Dictionary<string, string> _opts = new(StringComparer.OrdinalIgnoreCase);

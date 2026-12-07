@@ -44,6 +44,9 @@ internal static class Program
                 return args.Length == 0 ? 1 : 0;
             }
 
+            if (a.Flag("Interactive"))
+                return Workshop.Run();
+
             if (a.Flag("Dump")) return DoDump(a);
             if (a.Flag("Root")) return DoCreate(a, CertRole.Root);
             if (a.Flag("Subord", "Subordinate")) return DoCreate(a, CertRole.Subordinate);
@@ -60,6 +63,8 @@ internal static class Program
         catch (Exception ex)
         {
             Console.Error.WriteLine($"unexpected error: {ex.GetType().Name}: {ex.Message}");
+            if (Environment.GetEnvironmentVariable("MINICA_DEBUG") is not null)
+                Console.Error.WriteLine(ex);
             return 3;
         }
     }
@@ -69,6 +74,16 @@ internal static class Program
     // --------------------------------------------------------------------
 
     private static int DoCreate(ArgMap a, CertRole role)
+    {
+        using X509Certificate2 created = CreateCertificate(a, role);
+        WriteOutputs(created, role, a);
+        return 0;
+    }
+
+    internal static X509Certificate2 CreateCertificate(CertificateOptions options) =>
+        CreateCertificate(ArgMap.Parse(options.ToArguments()), options.Role);
+
+    private static X509Certificate2 CreateCertificate(ArgMap a, CertRole role)
     {
         KeyType keyType = ParseKeyType(a.Get("KeyType", "Key") ?? "ECC");
         if (keyType == KeyType.MlDsa && !MLDsa.IsSupported)
@@ -195,9 +210,7 @@ internal static class Program
             }
         }
 
-        try { WriteOutputs(created, role, a); }
-        finally { created.Dispose(); }
-        return 0;
+        return created;
     }
 
     private static void WriteOutputs(X509Certificate2 cert, CertRole role, ArgMap a)
@@ -205,11 +218,7 @@ internal static class Program
         string outPath = a.Get("Out", "Output") ?? DefaultOut(role);
         string password = Utils.ResolvePassword(a, confirm: true);
 
-        var pbe = new PbeParameters(PbeEncryptionAlgorithm.Aes256Cbc, HashAlgorithmName.SHA256, 600_000);
-        File.WriteAllBytes(outPath, cert.ExportPkcs12(pbe, password));
-
-        string cerPath = Path.ChangeExtension(outPath, ".cer");
-        File.WriteAllBytes(cerPath, cert.Export(X509ContentType.Cert));
+        CertificateFiles files = ExportCertificate(cert, outPath, password);
 
         Console.WriteLine($"created {role} certificate");
         Console.WriteLine($"  subject : {cert.Subject}");
@@ -224,8 +233,17 @@ internal static class Program
             Console.WriteLine($"  eku     : {string.Join(", ", ekuExt.EnhancedKeyUsages.Cast<Oid>()
                 .Select(o => o.FriendlyName ?? KnownOidName(o.Value ?? "") ?? o.Value))}");
         Console.WriteLine($"  sha256  : {cert.GetCertHashString(HashAlgorithmName.SHA256)}");
-        Console.WriteLine($"  pfx     : {Path.GetFullPath(outPath)}  (private key, AES-256 PKCS#12)");
-        Console.WriteLine($"  cer     : {Path.GetFullPath(cerPath)}  (public certificate)");
+        Console.WriteLine($"  pfx     : {files.PfxPath}  (private key, AES-256 PKCS#12)");
+        Console.WriteLine($"  cer     : {files.CerPath}  (public certificate)");
+    }
+
+    internal static CertificateFiles ExportCertificate(X509Certificate2 cert, string outPath, string password)
+    {
+        var pbe = new PbeParameters(PbeEncryptionAlgorithm.Aes256Cbc, HashAlgorithmName.SHA256, 600_000);
+        File.WriteAllBytes(outPath, cert.ExportPkcs12(pbe, password));
+        string cerPath = Path.ChangeExtension(outPath, ".cer");
+        File.WriteAllBytes(cerPath, cert.Export(X509ContentType.Cert));
+        return new CertificateFiles(Path.GetFullPath(outPath), Path.GetFullPath(cerPath));
     }
 
     // --------------------------------------------------------------------
@@ -263,7 +281,7 @@ internal static class Program
         return 0;
     }
 
-    private static void AppendExtension(StringBuilder sb, X509Extension ext)
+    internal static void AppendExtension(StringBuilder sb, X509Extension ext)
     {
         string oid = ext.Oid?.Value ?? "?";
         string name = ext.Oid?.FriendlyName ?? KnownOidName(oid) ?? "Unknown";
@@ -392,7 +410,7 @@ internal static class Program
         TotalKdfIterationLimit = 100_000_000,
     };
 
-    private static X509Certificate2 LoadIssuer(string path, string? password)
+    internal static X509Certificate2 LoadIssuer(string path, string? password)
     {
         if (!File.Exists(path)) throw new CaToolException($"issuer file not found: {path}");
         string pw = password ?? Utils.PromptOnce($"Enter passphrase for issuer '{Path.GetFileName(path)}': ", allowEmpty: false);
@@ -409,7 +427,7 @@ internal static class Program
         }
     }
 
-    private static X509Certificate2 LoadAny(string path, ArgMap a)
+    internal static X509Certificate2 LoadAny(string path, ArgMap a)
     {
         string ext = Path.GetExtension(path).ToLowerInvariant();
         byte[] raw = File.ReadAllBytes(path);
@@ -441,7 +459,7 @@ internal static class Program
     //  Describe helpers
     // --------------------------------------------------------------------
 
-    private static string DescribePublicKey(X509Certificate2 cert)
+    internal static string DescribePublicKey(X509Certificate2 cert)
     {
         string algOid = cert.PublicKey.Oid?.Value ?? "?";
 
@@ -471,14 +489,14 @@ internal static class Program
         return MlDsaName(algOid) ?? $"OID {algOid}";
     }
 
-    private static string Describe(Oid o)
+    internal static string Describe(Oid o)
     {
         string? value = o.Value;
         string? friendly = o.FriendlyName ?? MlDsaName(value ?? "") ?? KnownOidName(value ?? "");
         return !string.IsNullOrEmpty(friendly) ? $"{friendly} ({value})" : (value ?? "unknown");
     }
 
-    private static string? MlDsaName(string oid) => oid switch
+    internal static string? MlDsaName(string oid) => oid switch
     {
         "2.16.840.1.101.3.4.3.17" => "ML-DSA-44",
         "2.16.840.1.101.3.4.3.18" => "ML-DSA-65",
@@ -539,7 +557,7 @@ internal static class Program
         _ => throw new CaToolException($"unknown ML-DSA level '{s}' (use 44, 65, or 87)."),
     };
 
-    private static X509KeyUsageFlags ParseKeyUsage(string spec)
+    internal static X509KeyUsageFlags ParseKeyUsage(string spec)
     {
         X509KeyUsageFlags flags = X509KeyUsageFlags.None;
         foreach (string token in Utils.SplitList(spec))
@@ -561,7 +579,7 @@ internal static class Program
         return flags;
     }
 
-    private static OidCollection ParseEku(string spec)
+    internal static OidCollection ParseEku(string spec)
     {
         var oids = new OidCollection();
         foreach (string token in Utils.SplitList(spec))
@@ -603,25 +621,25 @@ internal static class Program
     //  Defaults
     // --------------------------------------------------------------------
 
-    private static string DefaultSubject(CertRole role) => role switch
+    internal static string DefaultSubject(CertRole role) => role switch
     {
         CertRole.Root => "CN=Example Root CA",
         CertRole.Subordinate => "CN=Example Issuing CA",
         _ => "CN=localhost",
     };
 
-    private static TimeSpan DefaultLifetime(CertRole role) => role switch
+    internal static TimeSpan DefaultLifetime(CertRole role) => role switch
     {
         CertRole.Root => TimeSpan.FromDays(3653),  // ~10 years
         CertRole.Subordinate => TimeSpan.FromDays(1826),  // ~5 years
         _ => TimeSpan.FromDays(397),   // CA/B leaf limit
     };
 
-    private static X509KeyUsageFlags DefaultKeyUsage(CertRole role, KeyType keyType) => role == CertRole.Leaf
+    internal static X509KeyUsageFlags DefaultKeyUsage(CertRole role, KeyType keyType) => role == CertRole.Leaf
         ? X509KeyUsageFlags.DigitalSignature | (keyType == KeyType.Rsa ? X509KeyUsageFlags.KeyEncipherment : 0)
         : X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign;
 
-    private static string DefaultOut(CertRole role) => role switch
+    internal static string DefaultOut(CertRole role) => role switch
     {
         CertRole.Root => "root-ca.pfx",
         CertRole.Subordinate => "subordinate-ca.pfx",
