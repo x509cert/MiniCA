@@ -121,6 +121,12 @@ public sealed class CertToolboxTests : IDisposable
         else
             Assert.Empty(certificate.Extensions.OfType<X509EnhancedKeyUsageExtension>());
         Assert.Contains("Root CA EKU restrictions", console.Output);
+        if (restrictTls)
+        {
+            Assert.Contains("CA purpose restriction", console.Output);
+            Assert.Contains("Continue with this restriction?", console.Output);
+            Assert.DoesNotContain("Accept these KU / EKU notes?", console.Output);
+        }
         Assert.Contains("Continue", console.Output);
         Assert.DoesNotContain("Back to CertToolbox", console.Output);
     }
@@ -210,6 +216,8 @@ public sealed class CertToolboxTests : IDisposable
         Select(console, 0);
         Enter(console, "41");
         Enter(console, "30");
+        Enter(console, "127.0.0.1");
+        Enter(console, "example.test");
         Enter(console, "localhost");
         Enter(console, "not-an-ip");
         Enter(console, "127.0.0.1,::1");
@@ -240,7 +248,58 @@ public sealed class CertToolboxTests : IDisposable
         Assert.Contains("must not outlive its issuer", console.Output);
         Assert.Contains("valid IPv4 or IPv6", console.Output);
         Assert.Contains("KU / EKU sanity check passed", console.Output);
+        Assert.Contains("is an IP address, not a DNS name", console.Output);
+        Assert.Contains("Localhost HTTPS preset needs DNS: localhost", console.Output);
+        var san = leaf.Extensions.OfType<X509SubjectAlternativeNameExtension>().Single();
+        Assert.Equal(["localhost"], san.EnumerateDnsNames());
+        Assert.Equal([IPAddress.Loopback, IPAddress.IPv6Loopback], san.EnumerateIPAddresses());
         Assert.DoesNotContain(Passphrase, console.Output);
+    }
+
+    [Theory]
+    [InlineData("127.0.0.1")]
+    [InlineData("::1")]
+    [InlineData("localhost,127.0.0.1")]
+    [InlineData("https://localhost")]
+    public void InvalidDnsSansAreRejectedBeforeKeyGeneration(string dns)
+    {
+        CaToolException error = Assert.Throws<CaToolException>(() => Program.CreateCertificate(
+            Options("CN=localhost") with
+            {
+                Role = CertRole.Leaf,
+                DnsNames = dns,
+                IpAddresses = "127.0.0.1,::1",
+                KeyType = KeyType.Rsa,
+                KeySize = 1,
+            }));
+        Assert.Contains(dns.Contains("https:") ? "not a valid DNS name" : "is an IP address, not a DNS name", error.Message);
+        Assert.Empty(Directory.GetFiles(_directory));
+    }
+
+    [Theory]
+    [InlineData("localhost", null, "127.0.0.1,::1", "localhost")]
+    [InlineData("localhost", "localhost", "127.0.0.1,::1", "localhost")]
+    [InlineData("service.example.test", null, "127.0.0.1", "service.example.test")]
+    [InlineData("127.0.0.1", null, "127.0.0.1", null)]
+    [InlineData("localhost", "other.example.test", null, "other.example.test")]
+    [InlineData("unused", "*.example.test", null, "*.example.test")]
+    public void SanInferenceKeepsDnsAndIpIdentitiesSeparate(string cn, string? dns, string? ips, string? expectedDns)
+    {
+        string path = Path.Combine(_directory, "issuer.pfx");
+        using X509Certificate2 issuer = Program.CreateCertificate(Options("CN=SAN Test Root"));
+        Program.ExportCertificate(issuer, path, Passphrase);
+        using X509Certificate2 leaf = Program.CreateCertificate(Options("CN=" + cn) with
+        {
+            Role = CertRole.Leaf,
+            Days = 10,
+            DnsNames = dns,
+            IpAddresses = ips,
+            IssuerPath = path,
+            IssuerPassword = Passphrase,
+        });
+        var san = leaf.Extensions.OfType<X509SubjectAlternativeNameExtension>().Single();
+        Assert.Equal(expectedDns is null ? Array.Empty<string>() : [expectedDns], san.EnumerateDnsNames());
+        Assert.Equal(Utils.SplitList(ips).Select(IPAddress.Parse), san.EnumerateIPAddresses());
     }
 
     [Theory]

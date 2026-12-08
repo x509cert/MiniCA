@@ -117,7 +117,7 @@ internal static class CertificateUsage
                 X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.NonRepudiation);
         }
         if (isCa && oids.Length > 0)
-            warnings.Add("An EKU on a CA can restrict the purposes of certificates below it.");
+            warnings.Add("An EKU on this CA can limit the purposes allowed for certificates it issues.");
         if (!isCa && flags.HasFlag(X509KeyUsageFlags.CrlSign))
             warnings.Add("CRL signing on a leaf is unusual; use it only for a dedicated CRL signer.");
         if (oids.Contains("2.5.29.37.0", StringComparer.Ordinal))

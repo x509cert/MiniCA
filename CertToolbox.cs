@@ -87,11 +87,13 @@ internal sealed class CertToolbox(IAnsiConsole console)
             IssuerPassword = role == CertRole.Root ? null : issuerPassword,
         };
 
+        bool localhostPreset = false;
         if (role == CertRole.Leaf)
         {
             string preset = Choose("Start with a preset", [
                 "Localhost HTTPS", "TLS server", "TLS client", "Custom leaf", Cancel,
             ]);
+            localhostPreset = preset == "Localhost HTTPS";
             options = options with
             {
                 Eku = preset switch { "TLS server" or "Localhost HTTPS" => "serverAuth", "TLS client" => "clientAuth", _ => null },
@@ -121,9 +123,19 @@ internal sealed class CertToolbox(IAnsiConsole console)
         {
             options = options with
             {
-                DnsNames = Ask("DNS names (comma-separated; blank uses a hostname-like CN)", options.DnsNames, ValidateDns, optional: true),
+                DnsNames = Ask("DNS names (not IP addresses; blank uses a hostname-like CN)", options.DnsNames,
+                    value => Validate(() =>
+                    {
+                        Utils.ValidateDnsNames(value);
+                        if (localhostPreset && !Utils.SplitList(value).Contains("localhost", StringComparer.OrdinalIgnoreCase))
+                            throw new CaToolException("The Localhost HTTPS preset needs DNS: localhost. Keep localhost in DNS names; put 127.0.0.1 and ::1 in IP addresses.");
+                    }), optional: !localhostPreset),
                 IpAddresses = Ask("IP addresses (comma-separated; optional)", options.IpAddresses, ValidateIps, optional: true),
             };
+            X509Extension? san = Utils.BuildSubjectAlternativeNames(
+                new X500DistinguishedName(options.Subject), options.DnsNames, options.IpAddresses);
+            if (san is X509SubjectAlternativeNameExtension names)
+                options = options with { DnsNames = string.Join(",", names.EnumerateDnsNames()) };
         }
 
         ShowKeyUsage(CertificateUsage.EffectiveKeyUsage(options), "Key usage if you make no changes");
@@ -254,11 +266,11 @@ internal sealed class CertToolbox(IAnsiConsole console)
                 _ => "[grey]No EKUs checked = no EKU extension. Preset purposes are already checked.[/]",
             });
             string[] selectedEkus = Checkboxes(options.Role switch
-                {
-                    CertRole.Root => "Root CA EKU restrictions (optional)",
-                    CertRole.Subordinate => "Intermediate CA EKU restrictions - select permitted purposes",
-                    _ => "Extended key usage - what will this certificate do?",
-                },
+            {
+                CertRole.Root => "Root CA EKU restrictions (optional)",
+                CertRole.Subordinate => "Intermediate CA EKU restrictions - select permitted purposes",
+                _ => "Extended key usage - what will this certificate do?",
+            },
                 CertificateUsage.EkuChoices.Select(choice => choice.Name).Concat([custom]).ToArray(),
                 defaults, name =>
                 {
@@ -314,9 +326,11 @@ internal sealed class CertToolbox(IAnsiConsole console)
             }
             if (check.Warnings.Count > 0)
             {
+                bool caRestriction = options.Role != CertRole.Leaf &&
+                    CertificateUsage.EkuOids(eku).Length > 0 && check.Warnings.Count == 1;
                 _console.Write(new Panel(new Text(string.Join(Environment.NewLine, check.Warnings), new Style(Color.Yellow)))
-                    .Header("[yellow]KU / EKU notes[/]").Border(BoxBorder.Rounded));
-                if (!Confirm("Accept these KU / EKU notes?", defaultValue: false))
+                    .Header(caRestriction ? "[yellow]CA purpose restriction[/]" : "[yellow]KU / EKU warnings[/]").Border(BoxBorder.Rounded));
+                if (!Confirm(caRestriction ? "Continue with this restriction?" : "Continue with these warnings?", defaultValue: false))
                 {
                     options = options with { Eku = eku };
                     continue;
@@ -324,7 +338,7 @@ internal sealed class CertToolbox(IAnsiConsole console)
             }
             _console.MarkupLine(check.Warnings.Count == 0
                 ? "[green]KU / EKU sanity check passed.[/]"
-                : "[yellow]KU / EKU selection accepted with notes.[/]");
+                : "[yellow]KU / EKU selection accepted with warnings.[/]");
             return options with { Eku = eku, KeyUsage = ku };
         }
     }
@@ -633,14 +647,7 @@ internal sealed class CertToolbox(IAnsiConsole console)
                 Utils.ValidateIntermediateCn(subject, issuer);
         });
 
-    private static ValidationResult ValidateDns(string value) => Validate(() =>
-    {
-        string[] names = Utils.SplitList(value).ToArray();
-        if (names.Length == 0) throw new CaToolException("Enter at least one DNS name.");
-        var builder = new SubjectAlternativeNameBuilder();
-        foreach (string name in names) builder.AddDnsName(name);
-        builder.Build();
-    });
+    private static ValidationResult ValidateDns(string value) => Validate(() => Utils.ValidateDnsNames(value));
 
     private static ValidationResult ValidateIps(string value) => Utils.SplitList(value).Any() &&
         Utils.SplitList(value).All(s => IPAddress.TryParse(s, out _))

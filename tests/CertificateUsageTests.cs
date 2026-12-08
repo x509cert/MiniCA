@@ -30,7 +30,7 @@ public sealed class CertificateUsageTests
         Assert.Equal(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, suggested);
         var check = CertificateUsage.Check((CertRole)role, KeyType.Ecc, "serverAuth", suggested);
         Assert.Empty(check.Errors);
-        Assert.Contains(check.Warnings, warning => warning.Contains("restrict"));
+        Assert.Contains(check.Warnings, warning => warning.Contains("limit the purposes"));
     }
 
     [Theory]
@@ -230,7 +230,7 @@ public sealed class CertificateUsageTests
         Assert.Equal("1.2.3.4.5", selected.Eku);
         Assert.Equal("digitalSignature", selected.KeyUsage);
         Assert.Contains("Custom EKU OIDs need application-specific KU checks", console.Output);
-        Assert.Contains("accepted with notes", console.Output);
+        Assert.Contains("accepted with warnings", console.Output);
     }
 
     [Fact]

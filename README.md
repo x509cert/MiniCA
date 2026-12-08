@@ -160,8 +160,11 @@ validate the chain.
 - Key usage and EKU default sensibly per role (CA → `keyCertSign,crlSign`;
   leaf → `digitalSignature` plus `keyEncipherment` for RSA, EKU
   `serverAuth,clientAuth`). Override with `-KeyUsage` / `-Eku`.
-- For a leaf with no explicit `-Dns`/`-Ip`, a hostname-looking CN is mirrored
-  into the SAN, since modern TLS ignores CN.
+- DNS SANs reject IP literals; put those in `-Ip` instead. For a leaf with no
+  explicit DNS names, a hostname-looking CN (including `localhost`, but not an
+  IP address) is mirrored into the DNS SAN even when IP SANs are provided.
+  Modern TLS hostname matching uses SAN, not CN. The Localhost HTTPS preset
+  requires `DNS: localhost` and defaults to `IP: 127.0.0.1` and `IP: ::1`.
 - The CDP is a single `fullName` URI, DER-encoded directly; as you noted it
   typically won't be exercised in a test setup (no CRL is published).
 - Validity defaults: root 2 years (730 days), subordinate 1 year (365 days),

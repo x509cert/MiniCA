@@ -85,6 +85,12 @@ internal static class Program
 
     private static X509Certificate2 CreateCertificate(ArgMap a, CertRole role)
     {
+        string subjectName = a.Get("Subject", "Subj", "CN") ?? DefaultSubject(role);
+        var dn = new X500DistinguishedName(subjectName);
+        X509Extension? san = role == CertRole.Leaf
+            ? Utils.BuildSubjectAlternativeNames(dn, a.Get("Dns", "DnsName"), a.Get("Ip", "IpAddress"))
+            : null;
+
         KeyType keyType = ParseKeyType(a.Get("KeyType", "Key") ?? "ECC");
         if (keyType == KeyType.MlDsa && !MLDsa.IsSupported)
             throw new CaToolException(
@@ -92,9 +98,6 @@ internal static class Program
                 "that implements ML-DSA (recent Windows builds via CNG, or OpenSSL 3.5+).");
 
         using KeyMaterial subject = GenerateKey(keyType, a);
-
-        string subjectName = a.Get("Subject", "Subj", "CN") ?? DefaultSubject(role);
-        var dn = new X500DistinguishedName(subjectName);
 
         DateTimeOffset notBefore = a.Get("NotBefore") is string nb
             ? ParseWhen(nb)
@@ -135,19 +138,7 @@ internal static class Program
         req.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(req.PublicKey, critical: false));
 
         // Subject alternative names (leaf)
-        if (role == CertRole.Leaf)
-        {
-            var san = new SubjectAlternativeNameBuilder();
-            bool any = false;
-            foreach (var name in Utils.SplitList(a.Get("Dns", "DnsName"))) { san.AddDnsName(name); any = true; }
-            foreach (var ip in Utils.SplitList(a.Get("Ip", "IpAddress"))) { san.AddIpAddress(IPAddress.Parse(ip)); any = true; }
-            if (!any && Utils.ExtractCn(dn) is string cn && Utils.LooksLikeHostname(cn))
-            {
-                san.AddDnsName(cn);   // modern TLS ignores CN; mirror it into SAN
-                any = true;
-            }
-            if (any) req.CertificateExtensions.Add(san.Build());
-        }
+        if (san is not null) req.CertificateExtensions.Add(san);
 
         // CRL distribution point (requested; commonly unused in test setups)
         if (a.Get("Cdp", "Crl") is string cdp && !string.IsNullOrWhiteSpace(cdp))

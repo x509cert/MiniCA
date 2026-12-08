@@ -5,6 +5,8 @@ using System;
 using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
+using System.Net;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
@@ -47,7 +49,47 @@ internal static class Utils
     }
 
     public static bool LooksLikeHostname(string s) =>
-        s.Contains('.') && !s.Contains(' ') && !s.Contains('@');
+        !IPAddress.TryParse(s, out _) &&
+        (string.Equals(s, "localhost", StringComparison.OrdinalIgnoreCase) ||
+            (s.Contains('.') && !s.Contains(' ') && !s.Contains('@')));
+
+    public static void ValidateDnsNames(string value)
+    {
+        string[] names = SplitList(value).ToArray();
+        if (names.Length == 0) throw new CaToolException("Enter at least one DNS name.");
+        var builder = new SubjectAlternativeNameBuilder();
+        foreach (string name in names)
+        {
+            if (IPAddress.TryParse(name, out _))
+                throw new CaToolException($"'{name}' is an IP address, not a DNS name. Put it in IP addresses (-Ip), not DNS names (-Dns).");
+            string hostname = name.StartsWith("*.", StringComparison.Ordinal) ? name[2..] : name;
+            if (Uri.CheckHostName(hostname) != UriHostNameType.Dns)
+                throw new CaToolException($"'{name}' is not a valid DNS name.");
+            builder.AddDnsName(name);
+        }
+        builder.Build();
+    }
+
+    public static X509SubjectAlternativeNameExtension? BuildSubjectAlternativeNames(
+        X500DistinguishedName subject, string? dns, string? ips)
+    {
+        string[] names = SplitList(dns).ToArray();
+        string[] addresses = SplitList(ips).ToArray();
+        if (names.Length == 0 && ExtractCn(subject) is string cn && LooksLikeHostname(cn))
+            names = [cn];
+        var builder = new SubjectAlternativeNameBuilder();
+        if (names.Length > 0) ValidateDnsNames(string.Join(",", names));
+        foreach (string name in names) builder.AddDnsName(name);
+        foreach (string address in addresses)
+        {
+            if (!IPAddress.TryParse(address, out IPAddress? ip))
+                throw new CaToolException($"'{address}' is not a valid IP address. Use IPv4 or IPv6 addresses with -Ip.");
+            builder.AddIpAddress(ip);
+        }
+        return names.Length + addresses.Length > 0
+            ? new X509SubjectAlternativeNameExtension(builder.Build().RawData, critical: false)
+            : null;
+    }
 
     // --------------------------------------------------------------------
     //  Console secrets
