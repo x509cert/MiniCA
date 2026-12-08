@@ -12,11 +12,13 @@ using Spectre.Console;
 
 namespace MiniCa;
 
-internal sealed class CertToolbox(IAnsiConsole console)
+internal sealed class CertToolbox(IAnsiConsole console,
+    Action<CertificateFiles, string, StoreLocation, string, bool>? importToStore = null)
 {
     private const string Cancel = "Cancel wizard";
     private const string Continue = "Continue";
     private readonly IAnsiConsole _console = console;
+    private readonly Action<CertificateFiles, string, StoreLocation, string, bool> _importToStore = importToStore ?? ImportToStore;
 
     public static int Run()
     {
@@ -28,19 +30,22 @@ internal sealed class CertToolbox(IAnsiConsole console)
 
     internal int RunLoop()
     {
-        _console.Write(new FigletText("MiniCA").Color(Color.Cyan1));
-        _console.Write(new Rule("[bold cyan]CertToolbox[/]").LeftJustified());
-        _console.MarkupLine("[grey]Test certificates, made easy. No trust-store changes are made.[/]");
-        _console.MarkupLine("[grey]Type /back at any text prompt to cancel. Ctrl+C exits.[/]");
-        _console.MarkupLine(MLDsa.IsSupported
-            ? "[green]RSA / ECDSA / ML-DSA (post-quantum) available[/]"
-            : "[grey]RSA / ECDSA available; ML-DSA (post-quantum) is unavailable on this platform.[/]");
+        _console.Write(new Rule());
+        _console.Write(new Text("""
+             __  __ _       _  ____    _
+            |  \/  (_)_ __ (_)/ ___|  / \
+            | |\/| | | '_ \| | |     / _ \
+            |_|  |_|_|_| |_|_|\____|/_/ \_\
+            """, new Style(Color.Cyan1)));
+        _console.WriteLine();
+        _console.Write(new Rule());
+        _console.MarkupLine("[white]Certificate testing toolbox. For testing and educational purposes only. DO NOT use in production[/]");
 
         while (true)
         {
             _console.WriteLine();
             string action = Choose("What would you like to make?", [
-                "Create a root CA", "Create an issuing CA", "Issue a leaf certificate",
+                "Create a root CA", "Create an issuing CA", "Create a leaf certificate",
                 "Build a complete test chain", "Inspect a certificate", "Exit",
             ]);
             try
@@ -49,7 +54,7 @@ internal sealed class CertToolbox(IAnsiConsole console)
                 {
                     case "Create a root CA": Create(CertRole.Root); break;
                     case "Create an issuing CA": Create(CertRole.Subordinate); break;
-                    case "Issue a leaf certificate": Create(CertRole.Leaf); break;
+                    case "Create a leaf certificate": Create(CertRole.Leaf); break;
                     case "Build a complete test chain": CreateChain(); break;
                     case "Inspect a certificate": Inspect(); break;
                     default:
@@ -169,6 +174,7 @@ internal sealed class CertToolbox(IAnsiConsole console)
         Step("3. Bring it to life");
         CertificateFiles files = Generate(options, password, "Generating key, signing, and protecting your private key...");
         Success(files);
+        if (OperatingSystem.IsWindows()) OfferStoreImport(files, role, password);
     }
 
     private X509Certificate2 OpenIssuer(string path, string password, CertRole role)
@@ -224,7 +230,8 @@ internal sealed class CertToolbox(IAnsiConsole console)
         return options with
         {
             KeyType = KeyType.Ecc,
-            Curve = Choose("ECDSA curve", ["nistP384", "nistP256", "nistP521", Cancel]),
+            Curve = Choose("ECDSA curve", ["nistP384", "nistP256", "nistP521", Cancel],
+                curve => curve == "nistP256" ? "nistP256 (deprecated)" : curve),
         };
     }
 
@@ -415,11 +422,12 @@ internal sealed class CertToolbox(IAnsiConsole console)
             CertificateOptions options = chain[i] with { IssuerPassword = i == 0 ? null : password };
             CertificateFiles files = Generate(options, password, $"[{i + 1}/3] Creating {options.Role} certificate...");
             Success(files);
+            if (OperatingSystem.IsWindows()) OfferStoreImport(files, options.Role, password);
         }
         var tree = new Tree("[bold green]Your test chain[/]");
         tree.AddNode(new Text(root.Subject)).AddNode(new Text(subordinate.Subject)).AddNode(new Text(leaf.Subject));
         _console.Write(tree);
-        _console.MarkupLine("[grey]Files created only; the root has not been installed in any trust store.[/]");
+        _console.MarkupLine("[grey]Files are saved. Any Windows certificate-store installation is reported above.[/]");
     }
 
     internal CertificateFiles Generate(CertificateOptions options, string password, string status)
@@ -522,6 +530,79 @@ internal sealed class CertToolbox(IAnsiConsole console)
             .Header("[bold green]Certificate created[/]").Border(BoxBorder.Rounded).BorderColor(Color.Green));
     }
 
+    internal void OfferStoreImport(CertificateFiles files, CertRole role, string password)
+    {
+        if (!Confirm("Add this certificate to a Windows certificate store?", defaultValue: false)) return;
+        const string skip = "Skip installation";
+        string scope = Choose("Windows store scope", ["CurrentUser", "LocalMachine", skip], value => value switch
+        {
+            "CurrentUser" => "Current User (your account; recommended)",
+            "LocalMachine" => "Local Machine (all users; administrator rights may be needed)",
+            _ => value,
+        });
+        if (scope == skip) return;
+        StoreLocation location = Enum.Parse<StoreLocation>(scope);
+        (string Name, string Label)[] stores =
+        [
+            ("My", "Personal"),
+            ("Root", "Trusted Root Certification Authorities"),
+            ("CA", "Intermediate Certification Authorities"),
+            ("TrustedPeople", "Trusted People"),
+            ("TrustedPublisher", "Trusted Publishers"),
+            ("WebHosting", "Web Hosting"),
+        ];
+        string recommended = role switch { CertRole.Root => "Root", CertRole.Subordinate => "CA", _ => "My" };
+        string storeName = Choose("Windows certificate store",
+            stores.OrderBy(store => store.Name == recommended ? 0 : 1).Select(store => store.Name).Append(skip),
+            value => value == skip ? value :
+                $"{stores.First(store => store.Name == value).Label} ({value}){(value == recommended ? " (recommended)" : "")}");
+        if (storeName == skip) return;
+        bool includePrivateKey = false;
+        if (storeName is "My" or "WebHosting")
+        {
+            const string pfx = "Certificate and private key (PFX)";
+            string material = Choose("What to install", [pfx, "Public certificate only (CER)", skip]);
+            if (material == skip) return;
+            includePrivateKey = material == pfx;
+        }
+        else
+        {
+            _console.MarkupLine("[grey]Only the public certificate will be installed; the private key stays in the PFX file.[/]");
+        }
+        try
+        {
+            _importToStore(files, password, location, storeName, includePrivateKey);
+            _console.Write(new Panel(new Text($"Installed in {location}\\{storeName}\n" +
+                (includePrivateKey ? "Certificate and private key." : "Public certificate only.")))
+                .Header("[bold green]Certificate installed[/]").Border(BoxBorder.Rounded));
+        }
+        catch (Exception ex) when (ex is CaToolException or CryptographicException or UnauthorizedAccessException or IOException or NotSupportedException)
+        {
+            _console.Write(new Panel(new Text($"Could not install in {location}\\{storeName}: {ex.Message}\n" +
+                "The CER and PFX files are still saved. Local Machine stores may require administrator rights."))
+                .Header("[red]Certificate installation failed[/]").Border(BoxBorder.Rounded));
+        }
+    }
+
+    internal static void ImportToStore(CertificateFiles files, string password, StoreLocation location,
+        string storeName, bool includePrivateKey)
+    {
+        if (!OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("Certificate-store installation is only available on Windows.");
+        if (includePrivateKey && storeName is "Root" or "CA" or "TrustedPeople" or "TrustedPublisher")
+            throw new CaToolException("Install private keys in Personal or Web Hosting, not a trust store.");
+        using var store = new X509Store(storeName, location);
+        store.Open(OpenFlags.ReadWrite);
+        X509KeyStorageFlags flags = X509KeyStorageFlags.PersistKeySet |
+            (location == StoreLocation.LocalMachine ? X509KeyStorageFlags.MachineKeySet : X509KeyStorageFlags.UserKeySet);
+        using X509Certificate2 certificate = includePrivateKey
+            ? X509CertificateLoader.LoadPkcs12FromFile(files.PfxPath, password, flags, Program.PfxLoaderLimits)
+            : X509CertificateLoader.LoadCertificateFromFile(files.CerPath);
+        if (includePrivateKey && !certificate.HasPrivateKey)
+            throw new CaToolException("The PFX does not contain a private key.");
+        store.Add(certificate);
+    }
+
     internal static void ValidateDestinations(IReadOnlyList<CertificateOptions> options)
     {
         var comparison = OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
@@ -557,11 +638,13 @@ internal sealed class CertToolbox(IAnsiConsole console)
         if (!Confirm("Replace all listed files?", defaultValue: false)) throw new OperationCanceledException();
     }
 
-    private string PickFile(string title, params string[] patterns)
+    internal string PickFile(string title, params string[] patterns)
     {
         string[] files = CertificateFileChoices(patterns);
+        var labels = files.ToDictionary(path => path,
+            path => $"{path} (file created {File.GetCreationTimeUtc(path):u})", StringComparer.Ordinal);
         var choices = files.Concat(["Enter a path...", Cancel]).ToArray();
-        string chosen = Choose(title, choices);
+        string chosen = Choose(title, choices, value => labels.TryGetValue(value, out string? label) ? label : value);
         return chosen == "Enter a path..."
             ? Ask("File path", validate: s => File.Exists(s) ? ValidationResult.Success() : ValidationResult.Error("File not found."))
             : chosen;
@@ -574,10 +657,10 @@ internal sealed class CertToolbox(IAnsiConsole console)
             .Distinct().OrderBy(p => p, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
-    private string Choose(string title, IEnumerable<string> choices)
+    private string Choose(string title, IEnumerable<string> choices, Func<string, string>? label = null)
     {
         string choice = _console.Prompt(new SelectionPrompt<string>().Title("[bold cyan]" + Markup.Escape(title) + "[/]")
-            .PageSize(10).UseConverter(Markup.Escape).AddChoices(choices)
+            .PageSize(10).UseConverter(value => Markup.Escape(label?.Invoke(value) ?? value)).AddChoices(choices)
             .HighlightStyle(new Style(Color.Cyan1)));
         if (choice == Cancel) throw new OperationCanceledException();
         return choice;

@@ -2,6 +2,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using Microsoft.Win32;
 using Spectre.Console.Testing;
 
 namespace MiniCa.Tests;
@@ -12,6 +13,32 @@ public sealed class CertToolboxTests : IDisposable
     private const string Passphrase = "test-only-passphrase";
 
     public CertToolboxTests() => Directory.CreateDirectory(_directory);
+
+    [Fact]
+    public void StartupShowsACompactAsciiBannerAndOnlyTheTestingNotice()
+    {
+        using var console = Console();
+        console.Profile.Width = 80;
+        Select(console, 5);
+
+        Assert.Equal(0, new CertToolbox(console).RunLoop());
+
+        string[] lines = console.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => line.TrimEnd('\r')).ToArray();
+        Assert.Equal(new string(lines[0][0], 80), lines[0]);
+        Assert.StartsWith(" __  __", lines[1]);
+        Assert.All(lines[1..5], line => Assert.InRange(line.Length, 1, 36));
+        Assert.Equal(lines[0], lines[5]);
+        Assert.DoesNotContain("CertToolbox", string.Join(" ", lines[..6]));
+        string output = string.Join(" ", lines.Select(line => line.Trim()));
+        Assert.Contains("Certificate testing toolbox. For testing and educational purposes only. DO NOT use in production", output);
+        Assert.DoesNotContain("For experimental use ONLY", output);
+        Assert.DoesNotContain("Test certificates, made easy.", output);
+        Assert.DoesNotContain("Type /back", output);
+        Assert.DoesNotContain("post-quantum", output);
+        Assert.Contains("Create a leaf certificate", output);
+        Assert.DoesNotContain("Issue a leaf certificate", output);
+    }
 
     public static IEnumerable<object[]> SupportedAlgorithms()
     {
@@ -42,6 +69,7 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, "mismatch");
         Enter(console, Passphrase);
         Enter(console, Passphrase);
+        DeclineStoreImport(console);
         Select(console, 5);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
@@ -105,6 +133,7 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, "y");
         Enter(console, Passphrase);
         Enter(console, Passphrase);
+        DeclineStoreImport(console);
         Select(console, 5);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
@@ -147,6 +176,7 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, "y");
         Enter(console, Passphrase);
         Enter(console, Passphrase);
+        DeclineStoreImport(console, count: 3);
         Select(console, 5);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
@@ -206,6 +236,7 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, "y");
         Enter(console, Passphrase);
         Enter(console, Passphrase);
+        DeclineStoreImport(console);
 
         Select(console, 2);
         PickExternalFile(console, subPath);
@@ -229,6 +260,7 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, "y");
         Enter(console, Passphrase);
         Enter(console, Passphrase);
+        DeclineStoreImport(console);
         Select(console, 5);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
@@ -336,6 +368,7 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, "y");
         Enter(console, Passphrase);
         Enter(console, Passphrase);
+        DeclineStoreImport(console);
         Select(console, 5);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
@@ -713,6 +746,244 @@ public sealed class CertToolboxTests : IDisposable
         Assert.DoesNotContain("keyEncipherment:", console.Output);
     }
 
+    [Theory]
+    [InlineData(".pfx")]
+    [InlineData(".p12")]
+    public void SigningFilePickerShowsCreationDateAndReturnsTheOriginalPath(string extension)
+    {
+        string filename = "minica-picker-[cyan]-" + Guid.NewGuid().ToString("N") + extension;
+        string path = Path.Combine(Environment.CurrentDirectory, filename);
+        using (File.Open(path, FileMode.CreateNew)) { }
+        try
+        {
+            DateTime created = File.GetCreationTimeUtc(path);
+            using var console = Console();
+            Select(console, 0);
+
+            string selected = new CertToolbox(console).PickFile("Choose an issuer PFX", filename);
+
+            Assert.Equal(path, Path.GetFullPath(selected));
+            Assert.True(File.Exists(selected));
+            Assert.Contains($"{filename} (file created {created:u})", console.Output);
+            Assert.DoesNotContain("Issuer passphrase", console.Output);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Theory]
+    [InlineData(0, 0, "Root", false)]
+    [InlineData(0, 1, "Root", false)]
+    [InlineData(1, 0, "CA", false)]
+    [InlineData(1, 1, "CA", false)]
+    [InlineData(2, 0, "My", true)]
+    [InlineData(2, 1, "My", true)]
+    public void StoreImportSuggestsTheCorrectStoreAndHonorsScope(int role, int scope, string storeName, bool privateKey)
+    {
+        using var console = Console();
+        Enter(console, "y");
+        Select(console, scope);
+        Select(console, 0);
+        if (privateKey) Select(console, 0);
+        var files = new CertificateFiles("created.pfx", "created.cer");
+        bool imported = false;
+        var toolbox = new CertToolbox(console, (actualFiles, password, location, name, includeKey) =>
+        {
+            imported = true;
+            Assert.Equal(files, actualFiles);
+            Assert.Equal(Passphrase, password);
+            Assert.Equal(scope == 0 ? StoreLocation.CurrentUser : StoreLocation.LocalMachine, location);
+            Assert.Equal(storeName, name);
+            Assert.Equal(privateKey, includeKey);
+        });
+
+        toolbox.OfferStoreImport(files, (CertRole)role, Passphrase);
+
+        Assert.True(imported);
+        Assert.Contains("Certificate installed", console.Output);
+        Assert.Contains("Trusted Root Certification Authorities", console.Output);
+        Assert.Contains("Intermediate Certification Authorities", console.Output);
+        Assert.Contains("Trusted People", console.Output);
+        Assert.Contains("Trusted Publishers", console.Output);
+        Assert.Contains("Web Hosting", console.Output);
+        Assert.DoesNotContain(Passphrase, console.Output);
+    }
+
+    [Fact]
+    public void StoreImportDefaultsToNo()
+    {
+        using var console = Console();
+        Enter(console, "");
+        var toolbox = new CertToolbox(console, (_, _, _, _, _) => Assert.Fail("Installation should not run."));
+
+        toolbox.OfferStoreImport(new CertificateFiles("created.pfx", "created.cer"), CertRole.Root, Passphrase);
+
+        Assert.DoesNotContain("Windows store scope", console.Output);
+        Assert.DoesNotContain("Certificate installed", console.Output);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void StoreImportCanBeSkippedBeforeAnyChanges(int stage)
+    {
+        using var console = Console();
+        Enter(console, "y");
+        Select(console, stage == 0 ? 2 : 0);
+        if (stage > 0) Select(console, stage == 1 ? 6 : 0);
+        if (stage > 1) Select(console, 2);
+        var toolbox = new CertToolbox(console, (_, _, _, _, _) => Assert.Fail("Installation should not run."));
+
+        toolbox.OfferStoreImport(new CertificateFiles("created.pfx", "created.cer"), CertRole.Leaf, Passphrase);
+
+        Assert.DoesNotContain("Certificate installed", console.Output);
+    }
+
+    [Fact]
+    public void LeafStoreImportCanInstallOnlyThePublicCertificate()
+    {
+        using var console = Console();
+        Enter(console, "y");
+        Select(console, 0);
+        Select(console, 0);
+        Select(console, 1);
+        bool imported = false;
+        var toolbox = new CertToolbox(console, (_, _, _, name, includeKey) =>
+        {
+            imported = true;
+            Assert.Equal("My", name);
+            Assert.False(includeKey);
+        });
+
+        toolbox.OfferStoreImport(new CertificateFiles("created.pfx", "created.cer"), CertRole.Leaf, Passphrase);
+
+        Assert.True(imported);
+        Assert.Contains("Public certificate only.", console.Output);
+    }
+
+    [Fact]
+    public void CaStoreImportCanChoosePersonalForItsPrivateKey()
+    {
+        using var console = Console();
+        Enter(console, "y");
+        Select(console, 0);
+        Select(console, 1);
+        Select(console, 0);
+        bool imported = false;
+        var toolbox = new CertToolbox(console, (_, _, _, name, includeKey) =>
+        {
+            imported = true;
+            Assert.Equal("My", name);
+            Assert.True(includeKey);
+        });
+
+        toolbox.OfferStoreImport(new CertificateFiles("created.pfx", "created.cer"), CertRole.Root, Passphrase);
+
+        Assert.True(imported);
+    }
+
+    [Fact]
+    public void StoreImportFailureIsReportedWithoutDeletingTheSavedFiles()
+    {
+        var files = new CertificateFiles(Path.Combine(_directory, "saved.pfx"), Path.Combine(_directory, "saved.cer"));
+        File.WriteAllText(files.PfxPath, "saved pfx");
+        File.WriteAllText(files.CerPath, "saved cer");
+        using var console = Console();
+        Enter(console, "y");
+        Select(console, 1);
+        Select(console, 0);
+        var toolbox = new CertToolbox(console, (_, _, _, _, _) => throw new UnauthorizedAccessException("Access denied."));
+
+        toolbox.OfferStoreImport(files, CertRole.Root, Passphrase);
+
+        Assert.Contains("Certificate installation failed", console.Output);
+        Assert.Contains("LocalMachine\\Root", console.Output);
+        Assert.Contains("Access denied.", console.Output);
+        Assert.DoesNotContain("Certificate installed", console.Output);
+        Assert.Equal("saved pfx", File.ReadAllText(files.PfxPath));
+        Assert.Equal("saved cer", File.ReadAllText(files.CerPath));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WindowsStoreImportPersistsOnlyTheRequestedMaterial(bool includePrivateKey)
+    {
+        var files = new CertificateFiles(Path.Combine(_directory, "import.pfx"), Path.Combine(_directory, "import.cer"));
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Throws<PlatformNotSupportedException>(() =>
+                CertToolbox.ImportToStore(files, Passphrase, StoreLocation.CurrentUser, "My", includePrivateKey));
+            return;
+        }
+        using X509Certificate2 certificate = Program.CreateCertificate(Options("CN=Temporary Store Test"));
+        files = Program.ExportCertificate(certificate, files.PfxPath, Passphrase);
+        if (!includePrivateKey) files = files with { PfxPath = Path.Combine(_directory, "not-present.pfx") };
+        string storeName = "MiniCa.Tests." + Guid.NewGuid().ToString("N");
+        using var store = new X509Store(storeName, StoreLocation.CurrentUser);
+        store.Open(OpenFlags.ReadWrite);
+        store.Close();
+        try
+        {
+            CertToolbox.ImportToStore(files, Passphrase, StoreLocation.CurrentUser, storeName, includePrivateKey);
+            store.Open(OpenFlags.ReadOnly | OpenFlags.OpenExistingOnly);
+            using X509Certificate2 installed = Assert.Single(store.Certificates.Cast<X509Certificate2>());
+            Assert.Equal(certificate.RawData, installed.RawData);
+            Assert.Equal(includePrivateKey, installed.HasPrivateKey);
+            if (includePrivateKey)
+            {
+                byte[] data = Encoding.UTF8.GetBytes("persistent Windows key");
+                using ECDsa? key = installed.GetECDsaPrivateKey();
+                using ECDsa? publicKey = certificate.GetECDsaPublicKey();
+                Assert.NotNull(key);
+                Assert.NotNull(publicKey);
+                byte[] signature = key.SignData(data, HashAlgorithmName.SHA256);
+                Assert.True(publicKey.VerifyData(data, signature, HashAlgorithmName.SHA256));
+            }
+        }
+        finally
+        {
+            try
+            {
+                store.Close();
+                store.Open(OpenFlags.ReadWrite | OpenFlags.OpenExistingOnly);
+                foreach (X509Certificate2 installed in store.Certificates)
+                {
+                    using (installed)
+                    {
+                        store.Remove(installed);
+                        using ECDsa? key = installed.GetECDsaPrivateKey();
+                        if (key is ECDsaCng cng) cng.Key.Delete();
+                    }
+                }
+            }
+            finally
+            {
+                store.Close();
+                Registry.CurrentUser.DeleteSubKeyTree(@"Software\Microsoft\SystemCertificates\" + storeName,
+                    throwOnMissingSubKey: false);
+            }
+        }
+    }
+
+    [Fact]
+    public void WindowsStoreImportRejectsPrivateKeysInTrustStores()
+    {
+        var files = new CertificateFiles("not-read.pfx", "not-read.cer");
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Throws<PlatformNotSupportedException>(() =>
+                CertToolbox.ImportToStore(files, Passphrase, StoreLocation.CurrentUser, "Root", includePrivateKey: true));
+            return;
+        }
+        foreach (string storeName in new[] { "Root", "CA", "TrustedPeople", "TrustedPublisher" })
+            Assert.Throws<CaToolException>(() =>
+                CertToolbox.ImportToStore(files, Passphrase, StoreLocation.CurrentUser, storeName, includePrivateKey: true));
+    }
+
     private static TestConsole Console()
     {
         var console = new TestConsole();
@@ -732,9 +1003,26 @@ public sealed class CertToolboxTests : IDisposable
         var options = new CertToolbox(console).ConfigureKey(new CertificateOptions(), allowMlDsa);
         bool useMlDsa = allowMlDsa && MLDsa.IsSupported;
         Assert.Equal(useMlDsa ? KeyType.MlDsa : KeyType.Ecc, options.KeyType);
+        if (!useMlDsa) Assert.Equal("nistP384", options.Curve);
         Assert.DoesNotContain("ECDSA (recommended)", console.Output);
         if (useMlDsa) Assert.Contains("ML-DSA (post-quantum, recommended)", console.Output);
         else Assert.DoesNotContain("ML-DSA", console.Output);
+    }
+
+    [Fact]
+    public void DeprecatedP256RemainsSelectableAndCreatesAValidKey()
+    {
+        using var console = Console();
+        SelectAlgorithm(console, 0, allowMlDsa: false);
+        Select(console, 1);
+        var options = new CertToolbox(console).ConfigureKey(Options("CN=P256 Compatibility"), allowMlDsa: false);
+
+        Assert.Contains("nistP256 (deprecated)", console.Output);
+        Assert.Equal("nistP256", options.Curve);
+        using X509Certificate2 certificate = Program.CreateCertificate(options);
+        using ECDsa? key = certificate.GetECDsaPublicKey();
+        Assert.NotNull(key);
+        Assert.Equal(256, key.KeySize);
     }
 
     private static void SelectAlgorithm(TestConsole console, int algorithm, bool allowMlDsa = true)
@@ -752,6 +1040,12 @@ public sealed class CertToolboxTests : IDisposable
     }
 
     private static void Enter(TestConsole console, string value) => console.Input.PushTextWithEnter(value);
+
+    private static void DeclineStoreImport(TestConsole console, int count = 1)
+    {
+        if (OperatingSystem.IsWindows())
+            for (int i = 0; i < count; i++) Enter(console, "n");
+    }
 
     private static void PickExternalFile(TestConsole console, string path)
     {

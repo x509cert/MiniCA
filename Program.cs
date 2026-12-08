@@ -22,6 +22,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using Spectre.Console;
 
 namespace MiniCa;
 
@@ -229,6 +230,9 @@ internal static class Program
         Console.WriteLine($"  sha256  : {cert.GetCertHashString(HashAlgorithmName.SHA256)}");
         Console.WriteLine($"  pfx     : {files.PfxPath}  (private key, AES-256 PKCS#12)");
         Console.WriteLine($"  cer     : {files.CerPath}  (public certificate)");
+        if (OperatingSystem.IsWindows() && !Console.IsInputRedirected && !Console.IsOutputRedirected &&
+            AnsiConsole.Profile.Capabilities.Interactive)
+            new CertToolbox(AnsiConsole.Console).OfferStoreImport(files, role, password);
     }
 
     internal static CertificateFiles ExportCertificate(X509Certificate2 cert, string outPath, string password)
@@ -335,6 +339,8 @@ internal static class Program
 
             case KeyType.Ecc:
                 ECCurve curve = ParseCurve(a.Get("Curve", "EcCurve") ?? "nistP384");
+                if (curve.Oid.Value == "1.2.840.10045.3.1.7")
+                    Console.Error.WriteLine("warning: P-256 (nistP256) is deprecated in MiniCA but remains selectable. Prefer nistP384 or nistP521.");
                 return KeyMaterial.FromEcdsa(ECDsa.Create(curve));
 
             case KeyType.MlDsa:
@@ -401,7 +407,7 @@ internal static class Program
     // applies to the integrity MAC), so loading our own files needs a higher
     // ceiling. Acceptable here: PFX inputs are operator-supplied, not untrusted
     // network data.
-    private static readonly Pkcs12LoaderLimits PfxLoaderLimits = new()
+    internal static readonly Pkcs12LoaderLimits PfxLoaderLimits = new()
     {
         MacIterationLimit = 10_000_000,
         IndividualKdfIterationLimit = 10_000_000,

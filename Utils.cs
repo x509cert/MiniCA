@@ -161,6 +161,7 @@ internal static class Utils
               -KeyType   RSA | ECC | ML-DSA           (default: ECC)
               -KeySize   <bits>                       RSA only (default: 3072)
               -Curve     nistP256 | nistP384 | nistP521   ECC only (default: nistP384)
+                           nistP256 (P-256) is deprecated in MiniCA but remains selectable
               -MLDsaLevel 44 | 65 | 87                ML-DSA only (default: 65)
 
             SUBJECT / VALIDITY

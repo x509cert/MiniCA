@@ -11,6 +11,8 @@ Private keys are written to passphrase-protected PKCS#12 (`.pfx`) files.
   a recent Windows build with CNG ML-DSA support, or OpenSSL 3.5+ on Linux.
   RSA and ECDSA work everywhere .NET 10 runs. The tool checks `MLDsa.IsSupported`
   and gives a clear error if the provider is missing.
+- MiniCA flags **P-256 (`nistP256`) as deprecated**, but still allows it.
+  The ECDSA default remains `nistP384`.
 
 ## Build
 
@@ -44,11 +46,17 @@ dotnet run -- -Interactive
 Use the arrow keys and Enter to choose an action:
 
 ```text
-MiniCA - CertToolbox
+--------------------------------------------------------------------------------
+ __  __ _       _  ____    _
+|  \/  (_)_ __ (_)/ ___|  / \
+| |\/| | | '_ \| | |     / _ \
+|_|  |_|_|_| |_|_|\____|/_/ \_\
+--------------------------------------------------------------------------------
+Certificate testing toolbox. For testing and educational purposes only. DO NOT use in production
 
 > Create a root CA
   Create an issuing CA
-  Issue a leaf certificate
+  Create a leaf certificate
   Build a complete test chain
   Inspect a certificate
   Exit
@@ -60,6 +68,10 @@ advanced key usage, EKU, path length, and CRL distribution settings. Review the
 certificate and a password-free PowerShell command before creating it. Existing
 output files require a separate replacement confirmation. Passphrases are masked
 and confirmed.
+
+File pickers show each file's creation timestamp in UTC, including encrypted
+signing PFX files. This is the filesystem creation date, not the certificate's
+`NotBefore` validity date.
 
 The subject prompt starts with an editable `CN=` prefix: type the common name
 after it, or edit the input to supply a full distinguished name.
@@ -117,12 +129,30 @@ Scripted CLI key defaults are unchanged.
 The inspector aligns identity, dates, keys, fingerprints, and extensions in one
 box. Public-key types include the encoded key value's size in bytes, excluding
 the certificate/PFX wrapper. Its validity indicator checks dates only, not
-certificate trust or revocation. CertToolbox does not install certificates or
-change trust stores.
+certificate trust or revocation.
+
+### Optional Windows certificate-store installation
+
+After creation on Windows, CertToolbox offers to install the certificate.
+Choose **No** (the default) to keep files only. Interactive CLI creation offers
+the same choice; redirected input/output never prompts for installation.
+The complete-chain wizard offers installation separately for each certificate.
+
+Choose **Current User** (recommended) or **Local Machine** (may require
+administrator rights), then a store. Suggested stores are **Trusted Root
+Certification Authorities** for roots, **Intermediate Certification Authorities**
+for intermediates, and **Personal** for leaves. **Trusted People**,
+**Trusted Publishers**, and **Web Hosting** are also available.
+
+Trust stores receive only the public CER certificate. Personal and Web Hosting
+let you choose the certificate plus its PFX private key, or the public certificate
+alone. Imported private keys persist in the selected user or machine scope.
+Installing a root in Trusted Root makes it trusted in that scope. Installation
+errors are reported separately and do not remove the saved CER/PFX files.
 
 Replace the input with `/back` at any text prompt, or choose **Cancel wizard** from a submenu,
 to cancel the current wizard. Ctrl+C exits. Interactive mode requires a terminal
-with non-redirected input and output. Existing CLI commands and no-argument
+with non-redirected input and output. Existing CLI syntax and no-argument
 behavior are unchanged.
 
 ## Tests
