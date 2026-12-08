@@ -77,6 +77,9 @@ public sealed class CertToolboxTests : IDisposable
         Assert.Equal("CN=Wizard [cyan] Root", cert.Subject);
         Assert.Equal(TimeSpan.FromDays(30), cert.NotAfter - cert.NotBefore);
         Assert.True(cert.HasPrivateKey);
+        byte[] serial = cert.GetSerialNumber();
+        Assert.Equal(16, serial.Length);
+        Assert.InRange(serial[^1], (byte)1, (byte)127);
         Assert.Equal(algorithm switch
         {
             0 => "1.2.840.10045.2.1",
@@ -183,6 +186,12 @@ public sealed class CertToolboxTests : IDisposable
         using X509Certificate2 root = Program.LoadIssuer(Path.Combine(directory, "CertToolboxTestRootCA.root.pfx"), Passphrase);
         using X509Certificate2 sub = Program.LoadIssuer(Path.Combine(directory, "CertToolboxTestIssuingCA.intermediate.pfx"), Passphrase);
         using X509Certificate2 leaf = Program.LoadIssuer(Path.Combine(directory, "localhost.leaf.pfx"), Passphrase);
+        foreach (X509Certificate2 certificate in new[] { root, sub, leaf })
+        {
+            byte[] serial = certificate.GetSerialNumber();
+            Assert.Equal(16, serial.Length);
+            Assert.InRange(serial[^1], (byte)1, (byte)127);
+        }
         Assert.Equal(TimeSpan.FromDays(730), root.NotAfter - root.NotBefore);
         Assert.Equal(TimeSpan.FromDays(365), sub.NotAfter - sub.NotBefore);
         Assert.Equal(TimeSpan.FromDays(90), leaf.NotAfter - leaf.NotBefore);

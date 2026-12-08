@@ -149,7 +149,15 @@ internal static class Program
         X509Certificate2 created;
         if (role == CertRole.Root)
         {
-            created = req.CreateSelfSigned(notBefore, notAfter);
+            X509SignatureGenerator generator = subject.Kind switch
+            {
+                KeyType.Rsa => X509SignatureGenerator.CreateForRSA(subject.Rsa!, RSASignaturePadding.Pkcs1),
+                KeyType.Ecc => X509SignatureGenerator.CreateForECDsa(subject.Ecdsa!),
+                KeyType.MlDsa => X509SignatureGenerator.CreateForMLDsa(subject.MlDsa!),
+                _ => throw new CaToolException("unknown key type."),
+            };
+            using X509Certificate2 publicCert = req.Create(dn, generator, notBefore, notAfter, NewSerial());
+            created = CopyWithPrivateKey(publicCert, subject);
         }
         else
         {
