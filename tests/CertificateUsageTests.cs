@@ -75,7 +75,7 @@ public sealed class CertificateUsageTests
         {
             Role = CertRole.Subordinate,
             Eku = "serverAuth",
-        }, issuer);
+        }, CertificateUsage.IssuerEkuOids(issuer));
 
         Assert.Equal("clientAuth", selected.Eku);
         Assert.Equal("keyCertSign,crlSign", selected.KeyUsage);
@@ -241,6 +241,36 @@ public sealed class CertificateUsageTests
         console.Input.PushKey(ConsoleKey.Spacebar);
         console.Input.PushKey(ConsoleKey.Enter);
         Assert.Throws<OperationCanceledException>(() => new CertToolbox(console).ConfigureUsages(new CertificateOptions()));
+    }
+
+    [Fact]
+    public void KnownOidNameRecognizesAnyExtendedKeyUsage()
+    {
+        Assert.Equal("Any Extended Key Usage", CertificateUsage.KnownOidName("2.5.29.37.0"));
+    }
+
+    [Fact]
+    public void IssuerLifetimeDaysReflectsActualRemainingUtcDays()
+    {
+        var now = DateTimeOffset.UtcNow;
+        using X509Certificate2 oneAndHalfDays = Program.CreateCertificate(new CertificateOptions
+        {
+            Role = CertRole.Root,
+            Subject = "CN=Short Lived Root",
+            NotBefore = now.AddHours(-1),
+            NotAfter = now.AddHours(36),
+        });
+        Assert.Equal(1, CertificateUsage.IssuerLifetimeDays(oneAndHalfDays));
+
+        using X509Certificate2 underOneDay = Program.CreateCertificate(new CertificateOptions
+        {
+            Role = CertRole.Root,
+            Subject = "CN=Expiring Soon Root",
+            NotBefore = now.AddHours(-1),
+            NotAfter = now.AddHours(12),
+        });
+        Assert.Equal(0, CertificateUsage.IssuerLifetimeDays(underOneDay));
+        Assert.Throws<CaToolException>(() => CertificateUsage.ValidateIssuer(underOneDay, CertRole.Leaf));
     }
 
     private static TestConsole Console()

@@ -19,7 +19,7 @@ public sealed class CertToolboxTests : IDisposable
     {
         using var console = Console();
         console.Profile.Width = 80;
-        Select(console, 5);
+        Select(console, 6);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
 
@@ -27,9 +27,13 @@ public sealed class CertToolboxTests : IDisposable
             .Select(line => line.TrimEnd('\r')).ToArray();
         Assert.Equal(new string(lines[0][0], 80), lines[0]);
         Assert.StartsWith(" __  __", lines[1]);
-        Assert.All(lines[1..5], line => Assert.InRange(line.Length, 1, 36));
-        Assert.Equal(lines[0], lines[5]);
-        Assert.DoesNotContain("CertToolbox", string.Join(" ", lines[..6]));
+        Assert.All(lines[1..6], line => Assert.InRange(line.Length, 1, 36));
+        Assert.Equal("by Michael Howard (Post Quantum Cryptography), Azure Security, Microsoft Corp.", lines[6]);
+        Assert.StartsWith("Version 1.00 (compiled ", lines[7]);
+        Assert.Contains(CertToolbox.BuildTimestamp, lines[7]);
+        Assert.NotEqual("unknown", CertToolbox.BuildTimestamp);
+        Assert.Equal(lines[0], lines[8]);
+        Assert.DoesNotContain("CertToolbox", string.Join(" ", lines[..9]));
         string output = string.Join(" ", lines.Select(line => line.Trim()));
         Assert.Contains("Certificate testing toolbox. For testing and educational purposes only. DO NOT use in production", output);
         Assert.DoesNotContain("For experimental use ONLY", output);
@@ -49,12 +53,12 @@ public sealed class CertToolboxTests : IDisposable
 
     [Theory]
     [MemberData(nameof(SupportedAlgorithms))]
-    public void RootWizardRetriesInvalidInputAndProtectsTheKey(int algorithm)
+    public void RootCreationRetriesInvalidInputAndProtectsTheKey(int algorithm)
     {
         using var console = Console();
         Select(console, 0);
         Enter(console, "");
-        Enter(console, "Wizard [cyan] Root");
+        Enter(console, "Test [cyan] Root");
         SelectAlgorithm(console, algorithm);
         Select(console, 0);
         Enter(console, "0");
@@ -70,12 +74,12 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, Passphrase);
         Enter(console, Passphrase);
         DeclineStoreImport(console);
-        Select(console, 5);
+        Select(console, 6);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         using X509Certificate2 cert = Program.LoadIssuer(path, Passphrase);
-        Assert.Equal("CN=Wizard [cyan] Root", cert.Subject);
-        Assert.Equal(TimeSpan.FromDays(30), cert.NotAfter - cert.NotBefore);
+        Assert.Equal("CN=Test [cyan] Root", cert.Subject);
+        Assert.Equal(TimeSpan.FromDays(30), cert.NotAfter.ToUniversalTime() - cert.NotBefore.ToUniversalTime());
         Assert.True(cert.HasPrivateKey);
         byte[] serial = cert.GetSerialNumber();
         Assert.Equal(16, serial.Length);
@@ -84,7 +88,7 @@ public sealed class CertToolboxTests : IDisposable
         {
             0 => "1.2.840.10045.2.1",
             1 => "1.2.840.113549.1.1.1",
-            _ => "2.16.840.1.101.3.4.3.18",
+            _ => "2.16.840.1.101.3.4.3.19",
         }, cert.PublicKey.Oid.Value);
         Assert.True(cert.Extensions.OfType<X509BasicConstraintsExtension>().Single().CertificateAuthority);
         using X509Certificate2 publicCert = X509CertificateLoader.LoadCertificateFromFile(Path.ChangeExtension(path, ".cer"));
@@ -93,10 +97,10 @@ public sealed class CertToolboxTests : IDisposable
         Assert.Contains("Passphrases do not match", console.Output);
         Assert.Contains("Use a .pfx or .p12", console.Output);
         Assert.Contains("Enter a common name after CN=.", console.Output);
-        Assert.Contains("CN=Wizard [cyan] Root", console.Output);
+        Assert.Contains("CN=Test [cyan] Root", console.Output);
         Assert.DoesNotContain(Passphrase, console.Output);
         Assert.DoesNotContain("first-attempt", console.Output);
-        if (algorithm == 2) Assert.Contains("ML-DSA-65 (post-quantum)", console.Output);
+        if (algorithm == 2) Assert.Contains("ML-DSA-87 (post-quantum)", console.Output);
         Assert.Contains("Key usage if you make no changes", console.Output);
         Assert.Contains("keyCertSign: Certificate signing (CA)", console.Output);
         Assert.Contains("crlSign: CRL signing", console.Output);
@@ -137,13 +141,13 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, Passphrase);
         Enter(console, Passphrase);
         DeclineStoreImport(console);
-        Select(console, 5);
+        Select(console, 6);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         using X509Certificate2 certificate = Program.LoadIssuer(path, Passphrase);
         Assert.Equal(restrictTls ? "CN=Root Usage Opt In, O=Example" : "CN=Root Usage Opt In", certificate.Subject);
         Assert.Contains(Path.Combine("Certs", "RootUsageOptIn.root.pfx"), console.Output);
-        Assert.Equal(TimeSpan.FromDays(730), certificate.NotAfter - certificate.NotBefore);
+        Assert.Equal(TimeSpan.FromDays(730), certificate.NotAfter.ToUniversalTime() - certificate.NotBefore.ToUniversalTime());
         Assert.True(certificate.Extensions.OfType<X509BasicConstraintsExtension>().Single().CertificateAuthority);
         Assert.Equal(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign,
             certificate.Extensions.OfType<X509KeyUsageExtension>().Single().KeyUsages);
@@ -163,10 +167,20 @@ public sealed class CertToolboxTests : IDisposable
         Assert.DoesNotContain("Back to CertToolbox", console.Output);
     }
 
+    public static IEnumerable<object[]> ChainProfiles()
+    {
+        yield return [false, false, false];
+        yield return [true, false, false];
+        if (MLDsa.IsSupported)
+        {
+            yield return [false, true, false];
+            yield return [false, true, true];
+        }
+    }
+
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void ChainWizardCreatesAValidLocalhostChain(bool newCertsDirectory)
+    [MemberData(nameof(ChainProfiles))]
+    public void ChainCreationCreatesAValidLocalhostChain(bool newCertsDirectory, bool mlDsa, bool useUniformLevel)
     {
         string directory = newCertsDirectory ? Path.Combine(_directory, "Certs") : _directory;
         using var console = Console();
@@ -174,27 +188,36 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, directory);
         Enter(console, "CertToolbox Test");
         Enter(console, "localhost");
-        SelectAlgorithm(console, 0);
-        Select(console, 0);
+        SelectAlgorithm(console, mlDsa ? 2 : 0);
+        Select(console, useUniformLevel ? 1 : 0);
+        Enter(console, "n");
         Enter(console, "y");
         Enter(console, Passphrase);
         Enter(console, Passphrase);
         DeclineStoreImport(console, count: 3);
-        Select(console, 5);
+        Select(console, 6);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         using X509Certificate2 root = Program.LoadIssuer(Path.Combine(directory, "CertToolboxTestRootCA.root.pfx"), Passphrase);
         using X509Certificate2 sub = Program.LoadIssuer(Path.Combine(directory, "CertToolboxTestIssuingCA.intermediate.pfx"), Passphrase);
         using X509Certificate2 leaf = Program.LoadIssuer(Path.Combine(directory, "localhost.leaf.pfx"), Passphrase);
+        if (mlDsa)
+        {
+            Assert.Equal(useUniformLevel ? "2.16.840.1.101.3.4.3.17" : "2.16.840.1.101.3.4.3.19", root.PublicKey.Oid.Value);
+            Assert.Equal(useUniformLevel ? "2.16.840.1.101.3.4.3.17" : "2.16.840.1.101.3.4.3.18", sub.PublicKey.Oid.Value);
+            Assert.Equal("2.16.840.1.101.3.4.3.17", leaf.PublicKey.Oid.Value);
+            Assert.Equal(root.PublicKey.Oid.Value, sub.SignatureAlgorithm.Value);
+            Assert.Equal(sub.PublicKey.Oid.Value, leaf.SignatureAlgorithm.Value);
+        }
         foreach (X509Certificate2 certificate in new[] { root, sub, leaf })
         {
             byte[] serial = certificate.GetSerialNumber();
             Assert.Equal(16, serial.Length);
             Assert.InRange(serial[^1], (byte)1, (byte)127);
         }
-        Assert.Equal(TimeSpan.FromDays(730), root.NotAfter - root.NotBefore);
-        Assert.Equal(TimeSpan.FromDays(365), sub.NotAfter - sub.NotBefore);
-        Assert.Equal(TimeSpan.FromDays(90), leaf.NotAfter - leaf.NotBefore);
+        Assert.Equal(TimeSpan.FromDays(730), root.NotAfter.ToUniversalTime() - root.NotBefore.ToUniversalTime());
+        Assert.Equal(TimeSpan.FromDays(365), sub.NotAfter.ToUniversalTime() - sub.NotBefore.ToUniversalTime());
+        Assert.Equal(TimeSpan.FromDays(90), leaf.NotAfter.ToUniversalTime() - leaf.NotBefore.ToUniversalTime());
         foreach (string filename in new[] { "CertToolboxTestRootCA.root.cer", "CertToolboxTestIssuingCA.intermediate.cer", "localhost.leaf.cer" })
             Assert.True(File.Exists(Path.Combine(directory, filename)));
         Assert.True(root.HasPrivateKey && sub.HasPrivateKey && leaf.HasPrivateKey);
@@ -221,7 +244,62 @@ public sealed class CertToolboxTests : IDisposable
     }
 
     [Fact]
-    public void IndividualWizardsUseAnIssuerAndApplyAdvancedExtensions()
+    public void ChainCreationChecksIssuerRestrictionsAndWritesSelectedUsages()
+    {
+        using var console = Console();
+        Select(console, 3);
+        Enter(console, _directory);
+        Enter(console, "Usage Test");
+        Enter(console, "localhost");
+        SelectAlgorithm(console, 1);
+        Select(console, 0);
+        Enter(console, "y");
+
+        // Root: restrict the chain to code signing, keeping both CA signing usages.
+        console.Input.PushKey(ConsoleKey.DownArrow);
+        console.Input.PushKey(ConsoleKey.DownArrow);
+        console.Input.PushKey(ConsoleKey.Spacebar);
+        console.Input.PushKey(ConsoleKey.Enter);
+        console.Input.PushKey(ConsoleKey.Enter);
+        Enter(console, "y");
+
+        // Intermediate: accept the inherited EKU and remove CRL signing.
+        console.Input.PushKey(ConsoleKey.Enter);
+        for (int i = 0; i < 6; i++) console.Input.PushKey(ConsoleKey.DownArrow);
+        console.Input.PushKey(ConsoleKey.Spacebar);
+        console.Input.PushKey(ConsoleKey.Enter);
+        Enter(console, "y");
+
+        // Leaf: try adding serverAuth, then remove it when the issuer check rejects it.
+        console.Input.PushKey(ConsoleKey.Spacebar);
+        console.Input.PushKey(ConsoleKey.Enter);
+        console.Input.PushKey(ConsoleKey.Enter);
+        Select(console, 0);
+        console.Input.PushKey(ConsoleKey.Spacebar);
+        console.Input.PushKey(ConsoleKey.Enter);
+        console.Input.PushKey(ConsoleKey.Enter);
+        Enter(console, "y");
+        Enter(console, Passphrase);
+        Enter(console, Passphrase);
+        DeclineStoreImport(console, count: 3);
+        Select(console, 6);
+
+        Assert.Equal(0, new CertToolbox(console).RunLoop());
+        Assert.Contains("Issuer EKU restrictions do not permit", console.Output);
+        void AssertUsages(string name, X509KeyUsageFlags expected)
+        {
+            using X509Certificate2 cert = X509CertificateLoader.LoadCertificateFromFile(Path.Combine(_directory, name));
+            Assert.Equal(expected, cert.Extensions.OfType<X509KeyUsageExtension>().Single().KeyUsages);
+            Assert.Equal("1.3.6.1.5.5.7.3.3", Assert.Single(cert.Extensions.OfType<X509EnhancedKeyUsageExtension>()
+                .Single().EnhancedKeyUsages.Cast<Oid>()).Value);
+        }
+        AssertUsages("UsageTestRootCA.root.cer", X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign);
+        AssertUsages("UsageTestIssuingCA.intermediate.cer", X509KeyUsageFlags.KeyCertSign);
+        AssertUsages("localhost.leaf.cer", X509KeyUsageFlags.DigitalSignature);
+    }
+
+    [Fact]
+    public void IndividualCreationsUseAnIssuerAndApplyAdvancedExtensions()
     {
         string rootPath = Path.Combine(_directory, "root.pfx");
         using X509Certificate2 root = Program.CreateCertificate(Options("CN=Existing Root") with { Days = 100 });
@@ -232,8 +310,8 @@ public sealed class CertToolboxTests : IDisposable
         Select(console, 1);
         PickExternalFile(console, rootPath);
         Enter(console, Passphrase);
-        Enter(console, "Wizard Issuing CA");
-        SelectAlgorithm(console, 0, allowMlDsa: false);
+        Enter(console, "Test Issuing CA");
+        SelectAlgorithm(console, 0);
         Select(console, 0);
         Enter(console, "40");
         Enter(console, "");
@@ -252,7 +330,7 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, Passphrase);
         Select(console, 0);
         Enter(console, "localhost");
-        SelectAlgorithm(console, 1, allowMlDsa: false);
+        SelectAlgorithm(console, 1);
         Select(console, 0);
         Enter(console, "41");
         Enter(console, "30");
@@ -270,13 +348,13 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, Passphrase);
         Enter(console, Passphrase);
         DeclineStoreImport(console);
-        Select(console, 5);
+        Select(console, 6);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         using X509Certificate2 sub = Program.LoadIssuer(subPath, Passphrase);
         using X509Certificate2 leaf = Program.LoadIssuer(leafPath, Passphrase);
-        Assert.Equal(TimeSpan.FromDays(40), sub.NotAfter - sub.NotBefore);
-        Assert.Equal(TimeSpan.FromDays(30), leaf.NotAfter - leaf.NotBefore);
+        Assert.Equal(TimeSpan.FromDays(40), sub.NotAfter.ToUniversalTime() - sub.NotBefore.ToUniversalTime());
+        Assert.Equal(TimeSpan.FromDays(30), leaf.NotAfter.ToUniversalTime() - leaf.NotBefore.ToUniversalTime());
         Assert.Equal(root.Subject, sub.Issuer);
         Assert.Equal(sub.Subject, leaf.Issuer);
         X509Extension cdp = Assert.Single(sub.Extensions.Cast<X509Extension>(), ext => ext.Oid?.Value == "2.5.29.31");
@@ -349,7 +427,7 @@ public sealed class CertToolboxTests : IDisposable
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void IntermediateWizardOffersMultiplePurposesWithoutAdvancedSettings(bool restrictPurposes)
+    public void IntermediateCreationOffersMultiplePurposesWithoutAdvancedSettings(bool restrictPurposes)
     {
         string rootPath = Path.Combine(_directory, "root.pfx");
         using X509Certificate2 root = Program.CreateCertificate(Options("CN=Existing Root, O=Root Org") with { Days = 100 });
@@ -361,7 +439,7 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, Passphrase);
         Enter(console, "existing root");
         Enter(console, "Purpose Restricted CA");
-        SelectAlgorithm(console, 0, allowMlDsa: false);
+        SelectAlgorithm(console, 0);
         Select(console, 0);
         Enter(console, "30");
         if (restrictPurposes)
@@ -381,7 +459,7 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, Passphrase);
         Enter(console, Passphrase);
         DeclineStoreImport(console);
-        Select(console, 5);
+        Select(console, 6);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         using X509Certificate2 intermediate = Program.LoadIssuer(path, Passphrase);
@@ -492,7 +570,7 @@ public sealed class CertToolboxTests : IDisposable
         Select(console, 1);
         PickExternalFile(console, rootPath);
         Enter(console, wrongPassword ? "incorrect" : Passphrase);
-        Select(console, 5);
+        Select(console, 6);
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         Assert.Contains(wrongPassword ? "could not open issuer PFX" : "permits leaf certificates only", console.Output);
         Assert.Equal(2, Directory.GetFiles(_directory).Length);
@@ -541,7 +619,7 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, path);
         Enter(console, "y");
         Enter(console, "n");
-        Select(console, 5);
+        Select(console, 6);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         Assert.Equal("existing private key", File.ReadAllText(path));
@@ -556,7 +634,7 @@ public sealed class CertToolboxTests : IDisposable
         Select(console, 0);
         for (int i = 0; i < 3; i++) console.Input.PushKey(ConsoleKey.Backspace);
         Enter(console, "/back");
-        Select(console, 5);
+        Select(console, 6);
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         Assert.Contains("Cancelled", console.Output);
         Assert.Empty(Directory.GetFiles(_directory));
@@ -586,7 +664,7 @@ public sealed class CertToolboxTests : IDisposable
             Assert.Contains(oidLabel, dump.ToString());
         }
         Assert.Contains(certificate.SerialNumber, console.Output);
-        Assert.Contains("Inspection does not verify trust, signatures, or revocation.", console.Output);
+        Assert.Contains("Trust is checked against the OS trust store; revocation is not checked.", console.Output);
         string[] lines = console.Output.Split('\n', StringSplitOptions.RemoveEmptyEntries)
             .Select(line => line.TrimEnd('\r')).ToArray();
         Assert.Single(lines, line => line.Contains('\u256d'));
@@ -641,7 +719,8 @@ public sealed class CertToolboxTests : IDisposable
         Select(console, listedFiles);
         Enter(console, path);
         if (pfx) Enter(console, Passphrase);
-        Select(console, 5);
+        if (OperatingSystem.IsWindows()) Enter(console, "n");
+        Select(console, 6);
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         Assert.Contains("Certificate inspector", console.Output);
         if (pfx) Assert.Contains("PFX passphrase", console.Output);
@@ -1057,9 +1136,523 @@ public sealed class CertToolboxTests : IDisposable
                 CertToolbox.ImportToStore(files, Passphrase, StoreLocation.CurrentUser, "Root", includePrivateKey: true));
             return;
         }
-        foreach (string storeName in new[] { "Root", "CA", "TrustedPeople", "TrustedPublisher" })
+        foreach (string storeName in new[] { "Root", "CA", "TrustedPeople", "TrustedPublisher", "root", "ca", "trustedpeople", "trustedpublisher" })
             Assert.Throws<CaToolException>(() =>
                 CertToolbox.ImportToStore(files, Passphrase, StoreLocation.CurrentUser, storeName, includePrivateKey: true));
+    }
+
+    [Fact]
+    public void AppendExtensionHandlesEmptyAndBlankLineFormatsWithoutDanglingHex()
+    {
+        var emptyBuilder = new StringBuilder();
+        Program.AppendExtension(emptyBuilder, new EmptyFormatExtension());
+        Assert.Contains("0102AB", emptyBuilder.ToString());
+
+        var blankLineBuilder = new StringBuilder();
+        Program.AppendExtension(blankLineBuilder, new BlankLineFormatExtension());
+        string formatted = blankLineBuilder.ToString();
+        Assert.Contains("Line 1", formatted);
+        Assert.Contains("Line 2", formatted);
+        Assert.DoesNotContain("DEAD", formatted);
+    }
+
+    [Fact]
+    public void MultiValuedRdnDoesNotThrowInExtractCnOrDefaultOut()
+    {
+        var dn = new X500DistinguishedName("CN=Multi+O=Org");
+        Assert.Null(Utils.ExtractCn(dn));
+        Assert.Throws<CaToolException>(() => Program.DefaultOut(CertRole.Root, dn.Name));
+    }
+
+    [Theory]
+    [InlineData("Dr. Jane Doe")]
+    [InlineData("name..dot")]
+    [InlineData("foo.bar/baz")]
+    [InlineData("1.2.3.4")]
+    public void NonHostnameCommonNamesDoNotFailLeafCreation(string cn)
+    {
+        string issuerPath = Path.Combine(_directory, "issuer.pfx");
+        using X509Certificate2 issuer = Program.CreateCertificate(Options("CN=CN Inference Root"));
+        Program.ExportCertificate(issuer, issuerPath, Passphrase);
+
+        using X509Certificate2 leaf = Program.CreateCertificate(Options($"CN={cn}") with
+        {
+            Role = CertRole.Leaf,
+            Days = 10,
+            IssuerPath = issuerPath,
+            IssuerPassword = Passphrase,
+        });
+
+        Assert.Empty(leaf.Extensions.OfType<X509SubjectAlternativeNameExtension>());
+    }
+
+    [Fact]
+    public void ArgMapRejectsUnknownOptionsConflictingModesAndExtraPositionals()
+    {
+        Assert.Throws<CaToolException>(() => ArgMap.Parse(["-Root", "-KeySz", "2048"]));
+        Assert.Throws<CaToolException>(() => ArgMap.Parse(["-Root", "-UnknownFlag"]));
+        Assert.Throws<CaToolException>(() => ArgMap.Parse(["-Root", "extra"]).EnsureMaxPositional(0));
+
+        int exitCode = Program.Main(["-Root", "-Leaf"]);
+        Assert.Equal(2, exitCode);
+    }
+
+    [Theory]
+    [InlineData("-Root", "-Days", "0")]
+    [InlineData("-Root", "-Days", "3000000")]
+    [InlineData("-Root", "-PathLength", "-1")]
+    [InlineData("-Root", "-Cdp", "not a uri")]
+    [InlineData("-Root", "-KeyUsage", "notAFlag")]
+    [InlineData("-Root", "-Password", "")]
+    public void CliRejectsInvalidArgumentsWithExitCodeTwo(params string[] args)
+    {
+        int exitCode = Program.Main(args);
+        Assert.Equal(2, exitCode);
+    }
+
+    [Theory]
+    [InlineData("1..2")]
+    [InlineData("1.2.٣.4")]
+    [InlineData("3.1")]
+    [InlineData("1")]
+    [InlineData("notAnOid")]
+    public void ParseEkuRejectsMalformedAndNonAsciiOids(string eku)
+    {
+        Assert.Throws<CaToolException>(() => Program.ParseEku(eku));
+    }
+
+    [Fact]
+    public void CertificateOptionsToStringRedactsIssuerPassword()
+    {
+        var options = Options("CN=Secret Check") with { IssuerPassword = Passphrase };
+        string text = options.ToString();
+        Assert.DoesNotContain(Passphrase, text);
+        Assert.Contains("[REDACTED]", text);
+    }
+
+    [Fact]
+    public void EmptyOptionalSansAreOmittedFromCommandLineAndShownAsNoneInReview()
+    {
+        var options = Options("CN=Empty SANs") with
+        {
+            Role = CertRole.Leaf,
+            DnsNames = "",
+            IpAddresses = "",
+        };
+        Assert.DoesNotContain("-Dns", options.CommandLine);
+        Assert.DoesNotContain("-Ip", options.CommandLine);
+        using var console = Console();
+        new CertToolbox(console).Review(options);
+        Assert.Contains("IP SANs", console.Output);
+        Assert.Contains("None", console.Output);
+    }
+
+    [Fact]
+    public void ChainCreationEscapesCommaInCaNameAndHandlesUppercaseLocalhost()
+    {
+        using var console = Console();
+        Select(console, 3);
+        Enter(console, _directory);
+        Enter(console, "Contoso, Inc.");
+        Enter(console, "LOCALHOST");
+        SelectAlgorithm(console, 0);
+        Select(console, 0);
+        Enter(console, "n");
+        Enter(console, "y");
+        Enter(console, Passphrase);
+        Enter(console, Passphrase);
+        DeclineStoreImport(console, count: 3);
+        Select(console, 6);
+
+        Assert.Equal(0, new CertToolbox(console).RunLoop());
+        string rootPath = Path.Combine(_directory, "Contoso,Inc.RootCA.root.pfx");
+        string subPath = Path.Combine(_directory, "Contoso,Inc.IssuingCA.intermediate.pfx");
+        string leafPath = Path.Combine(_directory, "LOCALHOST.leaf.pfx");
+        using X509Certificate2 root = Program.LoadIssuer(rootPath, Passphrase);
+        using X509Certificate2 sub = Program.LoadIssuer(subPath, Passphrase);
+        using X509Certificate2 leaf = Program.LoadIssuer(leafPath, Passphrase);
+        Assert.Equal("Contoso, Inc. Root CA", Utils.ExtractCn(root.SubjectName));
+        Assert.Equal("Contoso, Inc. Issuing CA", Utils.ExtractCn(sub.SubjectName));
+        var san = leaf.Extensions.OfType<X509SubjectAlternativeNameExtension>().Single();
+        Assert.Contains("LOCALHOST", san.EnumerateDnsNames());
+        Assert.Contains(IPAddress.Loopback, san.EnumerateIPAddresses());
+        Assert.Contains(IPAddress.IPv6Loopback, san.EnumerateIPAddresses());
+    }
+
+    [Fact]
+    public void CrossAlgorithmSigningUsesIssuerHashAndSupportsMlDsaSubjects()
+    {
+        string p521RootPath = Path.Combine(_directory, "p521-root.pfx");
+        using X509Certificate2 p521Root = Program.CreateCertificate(Options("CN=P521 Root") with
+        {
+            KeyType = KeyType.Ecc,
+            Curve = "nistP521",
+        });
+        Program.ExportCertificate(p521Root, p521RootPath, Passphrase);
+
+        using X509Certificate2 rsaLeaf = Program.CreateCertificate(Options("CN=rsa.example.test") with
+        {
+            Role = CertRole.Leaf,
+            KeyType = KeyType.Rsa,
+            KeySize = 2048,
+            Days = 10,
+            IssuerPath = p521RootPath,
+            IssuerPassword = Passphrase,
+        });
+        // ECDSA P-521 issuer signs with ecdsa-with-SHA512 (1.2.840.10045.4.3.4), not the RSA leaf's SHA-256.
+        Assert.Equal("1.2.840.10045.4.3.4", rsaLeaf.SignatureAlgorithm.Value);
+
+        if (!MLDsa.IsSupported) return;
+
+        using X509Certificate2 mlDsaFromEcc = Program.CreateCertificate(Options("CN=mldsa-ecc.example.test") with
+        {
+            Role = CertRole.Leaf,
+            KeyType = KeyType.MlDsa,
+            MlDsaLevel = 44,
+            Days = 10,
+            IssuerPath = p521RootPath,
+            IssuerPassword = Passphrase,
+        });
+        Assert.True(mlDsaFromEcc.HasPrivateKey);
+        Assert.Equal("2.16.840.1.101.3.4.3.17", mlDsaFromEcc.PublicKey.Oid.Value);
+        Assert.Equal("1.2.840.10045.4.3.4", mlDsaFromEcc.SignatureAlgorithm.Value);
+
+        using var chain = new X509Chain();
+        chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+        chain.ChainPolicy.CustomTrustStore.Add(p521Root);
+        chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+        chain.ChainPolicy.DisableCertificateDownloads = true;
+        Assert.True(chain.Build(mlDsaFromEcc), string.Join(", ", chain.ChainStatus.Select(s => s.StatusInformation)));
+    }
+
+    [Fact]
+    public void LeafCreationPromptsForPermittedEkusUnderRestrictedIssuer()
+    {
+        string rootPath = Path.Combine(_directory, "restricted-root.pfx");
+        using X509Certificate2 root = Program.CreateCertificate(Options("CN=Client Only Root") with
+        {
+            Days = 60,
+            Eku = "clientAuth",
+        });
+        Program.ExportCertificate(root, rootPath, Passphrase);
+        string leafPath = Path.Combine(_directory, "client-leaf.pfx");
+
+        using var console = Console();
+        Select(console, 2);
+        PickExternalFile(console, rootPath);
+        Enter(console, Passphrase);
+        Select(console, 4); // Custom leaf (default EKU would be serverAuth,clientAuth, which violates clientAuth-only issuer)
+        Enter(console, "client.example.test");
+        SelectAlgorithm(console, 0);
+        Select(console, 0);
+        Enter(console, "20");
+        Enter(console, "");
+        Enter(console, "");
+        // Proactive EKU/KU prompt seeded with issuer's allowed clientAuth EKU: accept defaults
+        Enter(console, "");
+        Enter(console, "");
+        Enter(console, "n"); // Advanced extensions
+        Enter(console, leafPath);
+        Enter(console, "y");
+        Enter(console, Passphrase);
+        Enter(console, Passphrase);
+        DeclineStoreImport(console);
+        Select(console, 6);
+
+        Assert.Equal(0, new CertToolbox(console).RunLoop());
+        using X509Certificate2 leaf = Program.LoadIssuer(leafPath, Passphrase);
+        Assert.Equal("1.3.6.1.5.5.7.3.2",
+            Assert.Single(leaf.Extensions.OfType<X509EnhancedKeyUsageExtension>().Single().EnhancedKeyUsages.Cast<Oid>()).Value);
+    }
+
+    [Fact]
+    public void CodeSigningPresetPromptsOnlyForCodeSigningPropertiesAndOmitsSans()
+    {
+        string rootPath = Path.Combine(_directory, "codesign-root.pfx");
+        using X509Certificate2 root = Program.CreateCertificate(Options("CN=Code Sign Root") with { Days = 400 });
+        Program.ExportCertificate(root, rootPath, Passphrase);
+        string leafPath = Path.Combine(_directory, "publisher.pfx");
+
+        using var console = Console();
+        Select(console, 2); // Create a leaf certificate
+        PickExternalFile(console, rootPath);
+        Enter(console, Passphrase);
+        Select(console, 3); // Code signing preset
+        Enter(console, "builds.contoso.com"); // hostname-like CN should NOT produce a DNS SAN for code signing
+        SelectAlgorithm(console, 1); // RSA (tests signing-only KU: no keyEncipherment)
+        Select(console, 0); // 3072-bit
+        Enter(console, ""); // accept default lifetime (365 days)
+        Enter(console, "y"); // add optional CDP URI
+        Enter(console, "https://crl.contoso.test/codesign.crl");
+        Enter(console, leafPath);
+        Enter(console, "y"); // create
+        Enter(console, Passphrase);
+        Enter(console, Passphrase);
+        DeclineStoreImport(console);
+        Select(console, 6); // Exit
+
+        Assert.Equal(0, new CertToolbox(console).RunLoop());
+        Assert.Contains("Publisher subject distinguished name", console.Output);
+        Assert.Contains("Add a CRL distribution point (CDP) URI?", console.Output);
+        Assert.DoesNotContain("DNS names", console.Output);
+        Assert.DoesNotContain("IP addresses", console.Output);
+        Assert.DoesNotContain("DNS SANs", console.Output);
+        Assert.DoesNotContain("IP SANs", console.Output);
+        Assert.DoesNotContain("Configure advanced extensions?", console.Output);
+
+        using X509Certificate2 leaf = Program.LoadIssuer(leafPath, Passphrase);
+        Assert.Equal(X509KeyUsageFlags.DigitalSignature,
+            leaf.Extensions.OfType<X509KeyUsageExtension>().Single().KeyUsages);
+        Assert.Equal(CertificateUsage.CodeSigningOid,
+            Assert.Single(leaf.Extensions.OfType<X509EnhancedKeyUsageExtension>().Single().EnhancedKeyUsages.Cast<Oid>()).Value);
+        Assert.Empty(leaf.Extensions.OfType<X509SubjectAlternativeNameExtension>());
+        Assert.Contains(leaf.Extensions, e => e.Oid?.Value == "2.5.29.31");
+        Assert.Equal(TimeSpan.FromDays(365), leaf.NotAfter.ToUniversalTime() - leaf.NotBefore.ToUniversalTime());
+    }
+
+    [Fact]
+    public void CodeSigningPresetRejectsIssuerThatDoesNotPermitCodeSigning()
+    {
+        string rootPath = Path.Combine(_directory, "tls-only-root.pfx");
+        using X509Certificate2 root = Program.CreateCertificate(Options("CN=TLS Only Root") with
+        {
+            Days = 60,
+            Eku = "serverAuth",
+        });
+        Program.ExportCertificate(root, rootPath, Passphrase);
+
+        using var console = Console();
+        Select(console, 2); // Create a leaf certificate
+        PickExternalFile(console, rootPath);
+        Enter(console, Passphrase);
+        Select(console, 3); // Code signing preset (rejected immediately by issuer policy)
+        Select(console, 6); // Exit
+
+        Assert.Equal(0, new CertToolbox(console).RunLoop());
+        Assert.Contains("Issuer EKU restrictions do not permit", console.Output);
+        Assert.DoesNotContain("Publisher subject distinguished name", console.Output);
+    }
+
+    [Fact]
+    public void EscapeClosesMainMenu()
+    {
+        using var console = Console();
+        console.Input.PushKey(ConsoleKey.Escape);
+
+        Assert.Equal(0, new CertToolbox(console).RunLoop());
+        Assert.Contains("MiniCA closed.", console.Output);
+    }
+
+    [Fact]
+    public void EscapeInConfigureKeyReturnsToAlgorithmMenu()
+    {
+        using var console = Console();
+        SelectAlgorithm(console, 1, allowMlDsa: false); // RSA
+        console.Input.PushKey(ConsoleKey.Escape); // Back to Subject key algorithm
+        SelectAlgorithm(console, 0, allowMlDsa: false); // ECDSA
+        Select(console, 0); // nistP384
+
+        var options = new CertToolbox(console).ConfigureKey(Options("CN=Esc Key"), allowMlDsa: false);
+
+        Assert.Equal(KeyType.Ecc, options.KeyType);
+        Assert.Equal("nistP384", options.Curve);
+        Assert.Contains("RSA key size", console.Output);
+        Assert.Contains("ECDSA curve", console.Output);
+    }
+
+    [Fact]
+    public void EscapeInLeafSubmenusNavigatesBackStepByStep()
+    {
+        string rootPath = Path.Combine(_directory, "esc-root.pfx");
+        using X509Certificate2 root = Program.CreateCertificate(Options("CN=Esc Root") with { Days = 100 });
+        Program.ExportCertificate(root, rootPath, Passphrase);
+
+        using var console = Console();
+        Select(console, 2); // Create a leaf certificate
+        PickExternalFile(console, rootPath);
+        Enter(console, Passphrase);
+        console.Input.PushKey(ConsoleKey.Escape); // Start with a preset -> back to Choose an issuer PFX
+        console.Input.PushKey(ConsoleKey.Escape); // Choose an issuer PFX -> back to main menu
+        console.Input.PushKey(ConsoleKey.Escape); // Main menu -> exit
+
+        Assert.Equal(0, new CertToolbox(console).RunLoop());
+        Assert.Contains("Start with a preset", console.Output);
+        Assert.Contains("Cancelled. Back at CertToolbox.", console.Output);
+        Assert.Contains("MiniCA closed.", console.Output);
+    }
+
+    [Fact]
+    public void EscapeInStoreImportNavigatesBackThroughMenus()
+    {
+        using var console = Console();
+        Enter(console, "y");
+        Select(console, 0); // CurrentUser
+        Select(console, 0); // Personal (My)
+        console.Input.PushKey(ConsoleKey.Escape); // What to install -> back to Windows certificate store
+        console.Input.PushKey(ConsoleKey.Escape); // Windows certificate store -> back to Windows store scope
+        Select(console, 1); // LocalMachine
+        Select(console, 0); // Personal (My)
+        Select(console, 1); // Public certificate only (CER)
+
+        bool imported = false;
+        var toolbox = new CertToolbox(console, (_, _, location, name, includeKey) =>
+        {
+            imported = true;
+            Assert.Equal(StoreLocation.LocalMachine, location);
+            Assert.Equal("My", name);
+            Assert.False(includeKey);
+        });
+
+        toolbox.OfferStoreImport(new CertificateFiles("created.pfx", "created.cer"), CertRole.Leaf, Passphrase);
+
+        Assert.True(imported);
+    }
+
+    [Fact]
+    public void EscapeInKeyUsageCheckboxesReturnsToEkuCheckboxes()
+    {
+        using var console = Console();
+        console.Input.PushKey(ConsoleKey.Enter); // Accept default EKUs
+        console.Input.PushKey(ConsoleKey.Escape); // Key usage -> back to EKU checkboxes
+        console.Input.PushKey(ConsoleKey.Enter); // Accept EKUs
+        console.Input.PushKey(ConsoleKey.Enter); // Accept Key usages
+
+        var options = new CertToolbox(console).ConfigureUsages(new CertificateOptions { Role = CertRole.Leaf, Eku = "serverAuth" });
+
+        Assert.Equal("serverAuth", options.Eku);
+        Assert.Contains("KU / EKU sanity check passed.", console.Output);
+    }
+
+    [Fact]
+    public void EscapeInTextPromptReturnsToPreviousMenu()
+    {
+        using var console = Console();
+        Select(console, 0); // Create a root CA
+        console.Input.PushKey(ConsoleKey.Escape); // Esc at Subject DN -> back to main menu
+        console.Input.PushKey(ConsoleKey.Escape); // Esc at main menu -> exit
+
+        Assert.Equal(0, new CertToolbox(console).RunLoop());
+        Assert.Contains("Cancelled. Back at CertToolbox.", console.Output);
+        Assert.Contains("MiniCA closed.", console.Output);
+        Assert.Empty(Directory.GetFiles(_directory));
+    }
+
+    [Fact]
+    public void InspectorOpensWindowsCertificateViewerAndLinksCerFile()
+    {
+        string pfxPath = Path.Combine(_directory, "view-me.pfx");
+        string cerPath = Path.ChangeExtension(pfxPath, ".cer");
+        using X509Certificate2 certificate = Program.CreateCertificate(Options("CN=Viewer Test"));
+        Program.ExportCertificate(certificate, pfxPath, Passphrase);
+
+        using var linkConsole = Console();
+        linkConsole.EmitAnsiSequences = true;
+        linkConsole.Profile.Capabilities.Links = true;
+        new CertToolbox(linkConsole).ShowCertificate(certificate, cerPath);
+        if (OperatingSystem.IsWindows())
+            Assert.Contains(new Uri(Path.GetFullPath(cerPath)).AbsoluteUri, linkConsole.Output);
+
+        using var pfxLinkConsole = Console();
+        pfxLinkConsole.EmitAnsiSequences = true;
+        pfxLinkConsole.Profile.Capabilities.Links = true;
+        new CertToolbox(pfxLinkConsole).ShowCertificate(certificate, pfxPath);
+        Assert.DoesNotContain(new Uri(Path.GetFullPath(pfxPath)).AbsoluteUri, pfxLinkConsole.Output);
+
+        if (!OperatingSystem.IsWindows()) return;
+
+        using var console = Console();
+        Select(console, 4); // Inspect a certificate
+        int listedFiles = CertToolbox.CertificateFileChoices("*.cer", "*.crt", "*.pem", "*.pfx", "*.p12").Length;
+        Select(console, listedFiles);
+        Enter(console, cerPath);
+        Enter(console, "y"); // Open in Windows Certificate Viewer
+        Select(console, 6); // Exit
+
+        string? openedSubject = null;
+        string? openedTitle = null;
+        var toolbox = new CertToolbox(console, openCertUi: (cert, title) =>
+        {
+            openedSubject = cert.Subject;
+            openedTitle = title;
+        });
+
+        Assert.Equal(0, toolbox.RunLoop());
+        Assert.Equal("CN=Viewer Test", openedSubject);
+        Assert.Equal("view-me.cer", openedTitle);
+    }
+
+    [Fact]
+    public void InspectorDisplaysGreenMarkWhenTrustedAndRedMarkWhenUntrusted()
+    {
+        string pfxPath = Path.Combine(_directory, "trust-check.pfx");
+        string cerPath = Path.ChangeExtension(pfxPath, ".cer");
+        using X509Certificate2 certificate = Program.CreateCertificate(Options("CN=Trust Inspect Test"));
+        Program.ExportCertificate(certificate, pfxPath, Passphrase);
+
+        // Freshly created test cert is not trusted by the OS trust store.
+        CertificateTrustResult osResult = CertificateEngine.EvaluateTrust(certificate);
+        Assert.False(osResult.IsTrusted);
+        Assert.Contains("untrusted root", osResult.Reason, StringComparison.OrdinalIgnoreCase);
+
+        using var untrustedConsole = Console();
+        untrustedConsole.EmitAnsiSequences = true;
+        untrustedConsole.Profile.Capabilities.ColorSystem = Spectre.Console.ColorSystem.Standard;
+        new CertToolbox(untrustedConsole,
+            evaluateTrust: _ => new CertificateTrustResult(false, "untrusted root"))
+            .ShowCertificate(certificate, cerPath);
+        Assert.Contains("\u001b[1;91m✗\u001b[0m", untrustedConsole.Output);
+        Assert.Contains("Not trusted", untrustedConsole.Output);
+
+        using var trustedConsole = Console();
+        trustedConsole.EmitAnsiSequences = true;
+        trustedConsole.Profile.Capabilities.ColorSystem = Spectre.Console.ColorSystem.Standard;
+        new CertToolbox(trustedConsole,
+            evaluateTrust: _ => new CertificateTrustResult(true, "Trusted by OS trust store"))
+            .ShowCertificate(certificate, cerPath);
+        Assert.Contains("\u001b[1;32m✓\u001b[0m", trustedConsole.Output);
+        Assert.Contains("Trusted by OS trust store", trustedConsole.Output);
+    }
+
+    [Fact]
+    public void CorruptCerFileReportsCertificateErrorNotPfxPasswordError()
+    {
+        string corruptDer = Path.Combine(_directory, "corrupt.cer");
+        File.WriteAllText(corruptDer, "not a valid certificate");
+
+        CaToolException derError = Assert.Throws<CaToolException>(() =>
+            CertificateEngine.ProbeCertificateFile(corruptDer));
+        Assert.Contains("could not read certificate", derError.Message);
+        Assert.DoesNotContain("PFX", derError.Message);
+
+        string corruptPem = Path.Combine(_directory, "corrupt-pem.cer");
+        File.WriteAllText(corruptPem, "-----BEGIN CERTIFICATE-----\nnot-valid-base64!!!\n-----END CERTIFICATE-----\n");
+
+        CertificateEngine.CertificateFileProbe probe = CertificateEngine.ProbeCertificateFile(corruptPem);
+        Assert.False(probe.IsPfx);
+        Assert.True(probe.IsPem);
+        CaToolException pemError = Assert.Throws<CaToolException>(() =>
+            CertificateEngine.LoadProbedCertificate(probe, () => throw new InvalidOperationException("Should not ask for password.")));
+        Assert.Contains("could not load certificate", pemError.Message);
+        Assert.DoesNotContain("PFX", pemError.Message);
+    }
+
+    [Fact]
+    public void CanUseOutputDirectoryHandlesLowercaseCertsOnWindows()
+    {
+        string lowerCerts = Path.Combine(_directory, "certs");
+        Assert.Equal(OperatingSystem.IsWindows(), Program.CanUseOutputDirectory(lowerCerts));
+    }
+
+    private sealed class EmptyFormatExtension()
+        : X509Extension(new Oid("1.2.3.4.5"), [0x01, 0x02, 0xAB], false)
+    {
+        public override string Format(bool multiLine) => "";
+    }
+
+    private sealed class BlankLineFormatExtension()
+        : X509Extension(new Oid("1.2.3.4.6"), [0xDE, 0xAD], false)
+    {
+        public override string Format(bool multiLine) => "Line 1\n\nLine 2";
     }
 
     private static TestConsole Console()

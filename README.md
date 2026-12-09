@@ -24,12 +24,13 @@ dotnet run -- -Root -Subject "CN=Test Root CA"
 
 ## Modes
 
-| Flag       | Creates                                   | Needs `-Issuer` |
+| Flag       | Action                                    | Needs `-Issuer` |
 |------------|-------------------------------------------|-----------------|
-| `-Root`    | self-signed Root CA                       | no              |
-| `-Subord`  | Subordinate (issuing) CA                  | yes             |
-| `-Leaf`    | end-entity certificate                    | yes             |
-| `-Dump`    | print a `.cer` / `.pfx`                    | no              |
+| `-Root`    | create a self-signed Root CA              | no              |
+| `-Subord`  | create a Subordinate (issuing) CA         | yes             |
+| `-Leaf`    | create an end-entity certificate          | yes             |
+| `-Dump`    | print a `.cer` / `.pfx`                   | no              |
+| `-Tree`    | visualize certificate relationships in a folder (`-Graph` alias, optional `-Recursive`, `-Password`) | no |
 
 Run `minica -Help` for the full option list.
 
@@ -59,12 +60,17 @@ Certificate testing toolbox. For testing and educational purposes only. DO NOT u
   Create a leaf certificate
   Build a complete test chain
   Inspect a certificate
+  Visualize certificate relationships
   Exit
 ```
 
-The creation wizard has localhost HTTPS, TLS server, TLS client, and custom leaf
-presets. It guides you through subjects, keys, validity, and SANs, with optional
-advanced key usage, EKU, path length, and CRL distribution settings. Review the
+Leaf creation has localhost HTTPS, TLS server, TLS client, code signing,
+and custom leaf presets. The code signing preset sets `codeSigning` EKU and
+`digitalSignature`-only key usage, skips TLS DNS/IP SAN prompts, and only asks
+for publisher subject, key algorithm, lifetime, optional CRL distribution point,
+and output path. Other leaf presets guide you through subjects, keys, validity,
+and SANs, with optional advanced key usage, EKU, path length, and CRL
+distribution settings. Review the
 certificate and a password-free PowerShell command before creating it. Existing
 output files require a separate replacement confirmation. Passphrases are masked
 and confirmed.
@@ -76,7 +82,7 @@ signing PFX files. This is the filesystem creation date, not the certificate's
 The subject prompt starts with an editable `CN=` prefix: type the common name
 after it, or edit the input to supply a full distinguished name.
 An intermediate's CN must differ from its issuing CA's CN, ignoring case and
-surrounding whitespace. The wizard prompts again if they match; the CLI rejects it.
+surrounding whitespace. Interactive mode prompts again if they match; the CLI rejects it.
 
 Intermediate creation always offers an EKU checkbox list; leaf creation offers
 it in advanced extensions. MiniCA then
@@ -85,7 +91,7 @@ and Enter to accept. Signing purposes default to `digitalSignature`; RSA TLS
 server and email-protection purposes also get `keyEncipherment`. CA certificates
 keep `keyCertSign,crlSign`. TLS client presets use signing-only defaults.
 
-The wizard checks the selected roles, algorithms, KUs, and EKUs together before
+CertToolbox checks the selected roles, algorithms, KUs, and EKUs together before
 continuing. Conflicts must be corrected; unusual or custom profiles require
 confirmation. Custom EKU OIDs remain available. Clearing all EKU checkboxes
 explicitly omits the EKU extension rather than restoring leaf defaults.
@@ -93,14 +99,14 @@ explicitly omits the EKU extension rather than restoring leaf defaults.
 Root creation offers a separate EKU/KU opt-in before advanced settings. The
 default is a general-purpose root: `keyCertSign,crlSign`, with no EKU restriction.
 Opt in to adjust the checklists; root EKUs restrict descendant purposes and
-require confirmation. **Continue** accepts the checked usages without cancelling
-creation. **Cancel wizard** remains a separate action.
+require confirmation. **Continue** accepts the checked usages without going
+back. **Back** (or pressing `Esc`) returns to the previous menu.
 
 Intermediate EKUs support multiple selections: TLS server, TLS client, code
 signing, email/S/MIME, time stamping, OCSP signing, Any Extended Key Usage, and
 custom OIDs. CA key usage stays `keyCertSign,crlSign`.
 
-The wizard and CLI require a currently valid signing CA with a private key.
+CertToolbox and the CLI require a currently valid signing CA with a private key.
 If its key usage extension is present, it must allow certificate signing. A CA
 with a path length of zero can issue leaves but not intermediates.
 Both modes reject requested child EKUs outside the selected issuer's
@@ -123,24 +129,71 @@ Explicit output paths must end in `.pfx` or `.p12`; the sibling `.cer` is reserv
 for the public certificate. Neither output may overwrite the issuer. The file picker includes certificates
 and PEM/PFX files in `Certs` as well as the current directory.
 
-The chain wizard creates a root, an issuing CA, and a localhost or named TLS leaf
-in `Certs` by default, or another existing output directory. It uses one algorithm profile and one passphrase
-for all three PFX files, and shows the resulting hierarchy. ML-DSA is the
-recommended, first-selected algorithm when supported; an individual ML-DSA
-subject also requires an ML-DSA issuer. Otherwise, ECDSA is selected first.
-Scripted CLI key defaults are unchanged.
+**Build a complete test chain** creates a root, an issuing CA, and a localhost or named TLS leaf
+in `Certs` by default, or another existing output directory. It uses one key
+algorithm and one passphrase for all three PFX files. When ML-DSA is selected,
+the default subject keys are **ML-DSA-87 for roots, ML-DSA-65 for intermediates,
+and ML-DSA-44 for leaves**. The same defaults apply to individual certificates
+and the CLI. Use `-MLDsaLevel` to override a certificate's level, or select a
+single level for all three during chain creation. Each child is signed with its
+issuer's key, not its own.
 
-The inspector aligns identity, dates, keys, fingerprints, and extensions in one
-box. Public-key types include the encoded key value's size in bytes, excluding
-the certificate/PFX wrapper. Its validity indicator checks dates only, not
-certificate trust or revocation.
+Before review, chain creation asks whether to customize certificate usage.
+The default is two unrestricted signing CAs and a TLS server leaf. Choose **Yes**
+to select EKUs and KUs for each certificate. A restricted CA only permits a
+subset of its EKUs in the next certificate; CertToolbox checks this before writing files.
+
+ML-DSA is selected first in interactive mode when supported on the platform;
+RSA, ECDSA, and ML-DSA issuers can sign any supported subject key type.
+Otherwise, ECDSA is selected first.
+The scripted CLI still defaults to ECC unless `-KeyType` is specified.
+
+The inspector aligns identity, dates, OS trust status (green `✓` if trusted,
+red `✗` if not; revocation is not checked), keys, fingerprints, and extensions
+in one box. Public-key types include the encoded key value's size in bytes,
+excluding the certificate/PFX wrapper. On Windows, `.cer`/`.crt` paths render as
+clickable terminal links and CertToolbox offers to open the inspected
+certificate in the native Windows Certificate Viewer.
+
+### Certificate relationship tree (`-Tree`)
+
+Point `-Tree` (or `-Graph`, or **Visualize certificate relationships** in
+CertToolbox) at a folder to render an issuer-to-subject CUI tree of all
+certificates it contains:
+
+```powershell
+minica -Tree Certs
+minica -Tree Certs -Detailed
+minica -Tree -Dir .\archive -Recursive -Detailed -Password "secret"
+```
+
+Relationships are resolved using Authority/Subject Key Identifiers (AKI/SKI),
+canonical issuer/subject DNs, and cryptographic signature checks, and each
+certificate is checked against the OS trust store (marked with a green `✓` if
+trusted or red `✗` if not; revocation is not checked). Duplicate
+files (such as sibling `.cer` and `.pfx` pairs) are merged per certificate,
+certificates whose issuer is not in the folder are grouped under a
+**MISSING ISSUER** node while preserving their own subtrees, and anomalies such
+as invalid signatures, expired certificates, non-CA issuers, `pathLen=0`
+violations, or leaves outliving their issuer are flagged inline. Pass
+`-Detailed` (or `-Verbose` / `-v`, or accept the default **Yes** at the
+detailed-info prompt in CertToolbox) to expand each certificate onto one
+labeled line per field with explanations for key type, validity window, trust
+status, signature verification, CA constraints, key usages, EKUs, SANs, and key
+identifiers (SKI/AKI). In interactive mode, CertToolbox prompts for a PFX
+passphrase only when encrypted `.pfx`/`.p12` files have no sibling public
+certificate (leave blank to skip them, or enter additional passphrases if files
+use different passphrases).
+On Windows, `.cer`/`.crt` filenames in the tree render as clickable terminal
+links and CertToolbox offers to open any certificate in the native Windows
+Certificate Viewer.
 
 ### Optional Windows certificate-store installation
 
 After creation on Windows, CertToolbox offers to install the certificate.
 Choose **No** (the default) to keep files only. Interactive CLI creation offers
 the same choice; redirected input/output never prompts for installation.
-The complete-chain wizard offers installation separately for each certificate.
+Complete-chain creation offers installation separately for each certificate.
 
 Choose **Current User** (recommended) or **Local Machine** (may require
 administrator rights), then a store. Suggested stores are **Trusted Root
@@ -154,8 +207,9 @@ alone. Imported private keys persist in the selected user or machine scope.
 Installing a root in Trusted Root makes it trusted in that scope. Installation
 errors are reported separately and do not remove the saved CER/PFX files.
 
-Replace the input with `/back` at any text prompt, or choose **Cancel wizard** from a submenu,
-to cancel the current wizard. Ctrl+C exits. Interactive mode requires a terminal
+Press `Esc` (or choose **Back** in a submenu, or type `/back` at a text prompt)
+to exit the current menu and return to the previous menu. Pressing `Esc` at the
+main menu closes CertToolbox. Ctrl+C exits. Interactive mode requires a terminal
 with non-redirected input and output. Existing CLI syntax and no-argument
 behavior are unchanged.
 
@@ -168,8 +222,8 @@ dotnet test .\minica.sln
 ## Example: build a chain
 
 ```
-# 1. ML-DSA-65 root
-minica -Root -Subject "CN=PQ Root CA" -KeyType ML-DSA -MLDsaLevel 65
+# 1. ML-DSA-87 root (the default level for a root)
+minica -Root -Subject "CN=PQ Root CA" -KeyType ML-DSA
 
 # 2. ECDSA P-384 issuing CA signed by the root
 minica -Subord -Issuer Certs\PQRootCA.root.pfx -Subject "CN=PQ Issuing CA" \
