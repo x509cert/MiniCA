@@ -279,7 +279,10 @@ public sealed class CertToolboxTests : IDisposable
         Assert.Equal(TimeSpan.FromDays(30), leaf.NotAfter - leaf.NotBefore);
         Assert.Equal(root.Subject, sub.Issuer);
         Assert.Equal(sub.Subject, leaf.Issuer);
-        Assert.Contains(sub.Extensions.Cast<X509Extension>(), ext => ext.Oid?.Value == "2.5.29.31");
+        X509Extension cdp = Assert.Single(sub.Extensions.Cast<X509Extension>(), ext => ext.Oid?.Value == "2.5.29.31");
+        Assert.False(cdp.Critical);
+        Assert.Equal(CertificateRevocationListBuilder.BuildCrlDistributionPointExtension(["https://crl.example.test/issuer.crl"]).RawData,
+            cdp.RawData);
         Assert.Equal(0, sub.Extensions.OfType<X509BasicConstraintsExtension>().Single().PathLengthConstraint);
         Assert.False(leaf.Extensions.OfType<X509BasicConstraintsExtension>().Single().CertificateAuthority);
         Assert.Equal("1.2.840.113549.1.1.1", leaf.PublicKey.Oid.Value);
@@ -495,6 +498,31 @@ public sealed class CertToolboxTests : IDisposable
         Assert.Equal(2, Directory.GetFiles(_directory).Length);
     }
 
+    [Theory]
+    [InlineData(false, X509KeyUsageFlags.DigitalSignature, false, "CA certificate")]
+    [InlineData(true, X509KeyUsageFlags.CrlSign, false, "key usage")]
+    [InlineData(true, X509KeyUsageFlags.KeyCertSign, true, "path length")]
+    public void SharedSignerRejectsIneligibleIssuers(bool isCa, X509KeyUsageFlags usage, bool leafSigningOnly, string reason)
+    {
+        using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP384);
+        var request = new CertificateRequest("CN=Test Issuer", key, HashAlgorithmName.SHA384);
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(isCa, leafSigningOnly, 0, true));
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(usage, true));
+        var now = DateTimeOffset.UtcNow;
+        using X509Certificate2 issuer = request.CreateSelfSigned(now.AddDays(-1), now.AddDays(60));
+        string issuerPath = Path.Combine(_directory, "issuer.pfx");
+        Program.ExportCertificate(issuer, issuerPath, Passphrase);
+
+        var child = Options("CN=Child") with
+        {
+            Role = leafSigningOnly ? CertRole.Subordinate : CertRole.Leaf,
+            IssuerPath = issuerPath,
+            IssuerPassword = Passphrase,
+        };
+        var error = Assert.Throws<CaToolException>(() => Program.CreateCertificate(child));
+        Assert.Contains(reason, error.Message);
+    }
+
     [Fact]
     public void DecliningReplacementPreservesBothFiles()
     {
@@ -648,11 +676,11 @@ public sealed class CertToolboxTests : IDisposable
     }
 
     [Theory]
-    [InlineData("certificate.cer")]
-    [InlineData("missing\\certificate.pfx")]
-    public void InvalidOutputPathsAreRejectedBeforeCreation(string relativePath)
+    [InlineData("", "certificate.cer")]
+    [InlineData("missing", "certificate.pfx")]
+    public void InvalidOutputPathsAreRejectedBeforeCreation(string directory, string filename)
     {
-        Assert.False(CertToolbox.ValidateOutput(Path.Combine(_directory, relativePath)).Successful);
+        Assert.False(CertToolbox.ValidateOutput(Path.Combine(_directory, directory, filename)).Successful);
     }
 
     [Theory]
@@ -701,6 +729,47 @@ public sealed class CertToolboxTests : IDisposable
         Assert.Equal(certificate.RawData, privateCertificate.RawData);
         Assert.Equal(certificate.RawData, publicCertificate.RawData);
         Assert.Equal(2, Directory.GetFiles(directory).Length);
+    }
+
+    [Fact]
+    public void ExportRejectsCerAsPrivateKeyPathWithoutChangingEitherFile()
+    {
+        string pfx = Path.Combine(_directory, "existing.pfx");
+        string cer = Path.ChangeExtension(pfx, ".cer");
+        File.WriteAllText(pfx, "original key file");
+        File.WriteAllText(cer, "original public file");
+        using X509Certificate2 cert = Program.CreateCertificate(Options("CN=New Root"));
+
+        Assert.Throws<CaToolException>(() => Program.ExportCertificate(cert, cer, Passphrase));
+        Assert.Equal("original key file", File.ReadAllText(pfx));
+        Assert.Equal("original public file", File.ReadAllText(cer));
+    }
+
+    [Fact]
+    public void ExportRejectsInvalidCerDestinationBeforeWritingPfx()
+    {
+        string pfx = Path.Combine(_directory, "existing.p12");
+        File.WriteAllText(pfx, "original key file");
+        Directory.CreateDirectory(Path.ChangeExtension(pfx, ".cer"));
+        using X509Certificate2 cert = Program.CreateCertificate(Options("CN=New Root"));
+
+        Assert.Throws<CaToolException>(() => Program.ExportCertificate(cert, pfx, Passphrase));
+        Assert.Equal("original key file", File.ReadAllText(pfx));
+    }
+
+    [Theory]
+    [InlineData(".pfx")]
+    [InlineData(".cer")]
+    public void ExportDoesNotOverwriteTheSigningFile(string issuerExtension)
+    {
+        string pfx = Path.Combine(_directory, "existing.pfx");
+        string issuerPath = Path.ChangeExtension(pfx, issuerExtension);
+        File.WriteAllText(issuerPath, "original issuer file");
+        using X509Certificate2 cert = Program.CreateCertificate(Options("CN=New Root"));
+
+        Assert.Throws<CaToolException>(() => Program.ExportCertificate(cert, pfx, Passphrase, issuerPath));
+        Assert.Equal("original issuer file", File.ReadAllText(issuerPath));
+        Assert.Single(Directory.EnumerateFiles(_directory));
     }
 
     [Fact]

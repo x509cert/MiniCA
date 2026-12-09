@@ -14,7 +14,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.Formats.Asn1;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -141,9 +140,8 @@ internal static class Program
         // Subject alternative names (leaf)
         if (san is not null) req.CertificateExtensions.Add(san);
 
-        // CRL distribution point (requested; commonly unused in test setups)
         if (a.Get("Cdp", "Crl") is string cdp && !string.IsNullOrWhiteSpace(cdp))
-            req.CertificateExtensions.Add(BuildCrlDistributionPoint(cdp));
+            req.CertificateExtensions.Add(CertificateRevocationListBuilder.BuildCrlDistributionPointExtension([cdp], critical: false));
 
         // Create / sign
         X509Certificate2 created;
@@ -163,8 +161,7 @@ internal static class Program
         {
             string issuerPath = a.Require("Issuer");
             using X509Certificate2 issuer = LoadIssuer(issuerPath, a.Get("IssuerPassword", "IssuerPass"));
-            if (!issuer.HasPrivateKey)
-                throw new CaToolException("issuer PFX does not contain a usable private key.");
+            CertificateUsage.ValidateIssuer(issuer, role);
             if (role == CertRole.Subordinate)
                 Utils.ValidateIntermediateCn(dn, issuer.SubjectName);
             CertificateUsage.ValidateIssuerEkus(issuer, ekuSpec);
@@ -180,9 +177,9 @@ internal static class Program
             // RSA and ECDSA issuers, so we build the signature generator from the
             // issuer's private key explicitly to also cover ML-DSA.
             string issuerOid = issuer.PublicKey.Oid?.Value ?? "";
-            RSA? issRsa = issuer.GetRSAPrivateKey();
-            ECDsa? issEc = issRsa is null ? issuer.GetECDsaPrivateKey() : null;
-            MLDsa? issMl = (issRsa is null && issEc is null && MlDsaName(issuerOid) is not null)
+            using RSA? issRsa = issuer.GetRSAPrivateKey();
+            using ECDsa? issEc = issRsa is null ? issuer.GetECDsaPrivateKey() : null;
+            using MLDsa? issMl = (issRsa is null && issEc is null && MlDsaName(issuerOid) is not null)
                 ? issuer.GetMLDsaPrivateKey()
                 : null;
 
@@ -193,24 +190,15 @@ internal static class Program
                     "an ML-DSA subject can only be signed by an ML-DSA issuer here " +
                     "(RSA/ECDSA issuers need a signature hash that an ML-DSA request does not provide).");
 
-            try
-            {
-                X509SignatureGenerator generator =
-                    issRsa is not null ? X509SignatureGenerator.CreateForRSA(issRsa, RSASignaturePadding.Pkcs1)
-                    : issEc is not null ? X509SignatureGenerator.CreateForECDsa(issEc)
-                    : issMl is not null ? X509SignatureGenerator.CreateForMLDsa(issMl)
-                    : throw new CaToolException($"issuer key algorithm is not supported for signing (OID {issuerOid}).");
+            X509SignatureGenerator generator =
+                issRsa is not null ? X509SignatureGenerator.CreateForRSA(issRsa, RSASignaturePadding.Pkcs1)
+                : issEc is not null ? X509SignatureGenerator.CreateForECDsa(issEc)
+                : issMl is not null ? X509SignatureGenerator.CreateForMLDsa(issMl)
+                : throw new CaToolException($"issuer key algorithm is not supported for signing (OID {issuerOid}).");
 
-                using X509Certificate2 publicCert =
-                    req.Create(issuer.SubjectName, generator, notBefore, notAfter, NewSerial());
-                created = CopyWithPrivateKey(publicCert, subject);
-            }
-            finally
-            {
-                issRsa?.Dispose();
-                issEc?.Dispose();
-                issMl?.Dispose();
-            }
+            using X509Certificate2 publicCert =
+                req.Create(issuer.SubjectName, generator, notBefore, notAfter, NewSerial());
+            created = CopyWithPrivateKey(publicCert, subject);
         }
 
         return created;
@@ -221,7 +209,7 @@ internal static class Program
         string outPath = a.Get("Out", "Output") ?? DefaultOut(role, cert.Subject);
         string password = Utils.ResolvePassword(a, confirm: true);
 
-        CertificateFiles files = ExportCertificate(cert, outPath, password);
+        CertificateFiles files = ExportCertificate(cert, outPath, password, role == CertRole.Root ? null : a.Get("Issuer"));
 
         Console.WriteLine($"created {role} certificate");
         Console.WriteLine($"  subject : {cert.Subject}");
@@ -243,16 +231,36 @@ internal static class Program
             new CertToolbox(AnsiConsole.Console).OfferStoreImport(files, role, password);
     }
 
-    internal static CertificateFiles ExportCertificate(X509Certificate2 cert, string outPath, string password)
+    internal static CertificateFiles ResolveOutputFiles(string outPath)
     {
-        string directory = Path.GetDirectoryName(Path.GetFullPath(outPath))!;
-        if (!Directory.Exists(directory) && CanUseOutputDirectory(directory))
-            Directory.CreateDirectory(directory);
+        if (Path.GetExtension(outPath).ToLowerInvariant() is not (".pfx" or ".p12"))
+            throw new CaToolException("Use a .pfx or .p12 filename; a separate .cer file will also be written.");
+        string pfx = Path.GetFullPath(outPath);
+        string cer = Path.ChangeExtension(pfx, ".cer");
+        if (Path.GetFileName(pfx).IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            throw new CaToolException("The output filename contains invalid characters.");
+        if (!CanUseOutputDirectory(Path.GetDirectoryName(pfx)!))
+            throw new CaToolException("The output directory does not exist.");
+        if (Directory.Exists(pfx) || Directory.Exists(cer))
+            throw new CaToolException("An output path names a directory. Choose a different filename.");
+        return new CertificateFiles(pfx, cer);
+    }
+
+    internal static CertificateFiles ExportCertificate(X509Certificate2 cert, string outPath, string password, string? issuerPath = null)
+    {
+        CertificateFiles files = ResolveOutputFiles(outPath);
+        if (issuerPath is not null)
+        {
+            string issuer = Path.GetFullPath(issuerPath);
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (issuer.Equals(files.PfxPath, comparison) || issuer.Equals(files.CerPath, comparison))
+                throw new CaToolException("Output would overwrite the issuer. Choose a different filename.");
+        }
+        Directory.CreateDirectory(Path.GetDirectoryName(files.PfxPath)!);
         var pbe = new PbeParameters(PbeEncryptionAlgorithm.Aes256Cbc, HashAlgorithmName.SHA256, 600_000);
-        File.WriteAllBytes(outPath, cert.ExportPkcs12(pbe, password));
-        string cerPath = Path.ChangeExtension(outPath, ".cer");
-        File.WriteAllBytes(cerPath, cert.Export(X509ContentType.Cert));
-        return new CertificateFiles(Path.GetFullPath(outPath), Path.GetFullPath(cerPath));
+        File.WriteAllBytes(files.PfxPath, cert.ExportPkcs12(pbe, password));
+        File.WriteAllBytes(files.CerPath, cert.Export(X509ContentType.Cert));
+        return files;
     }
 
     // --------------------------------------------------------------------
@@ -382,29 +390,6 @@ internal static class Program
         <= 384 => HashAlgorithmName.SHA384,
         _ => HashAlgorithmName.SHA512,
     };
-
-    // --------------------------------------------------------------------
-    //  CRL distribution point (DER-encoded by hand to stay self-contained)
-    // --------------------------------------------------------------------
-    //
-    //  CRLDistributionPoints ::= SEQUENCE OF DistributionPoint
-    //  DistributionPoint     ::= SEQUENCE { distributionPoint [0] DistributionPointName OPTIONAL ... }
-    //  DistributionPointName ::= CHOICE  { fullName [0] GeneralNames ... }
-    //  GeneralName           ::= CHOICE  { ... uniformResourceIdentifier [6] IA5String }
-    private static X509Extension BuildCrlDistributionPoint(string url)
-    {
-        var writer = new AsnWriter(AsnEncodingRules.DER);
-        using (writer.PushSequence())                                   // CRLDistributionPoints
-        using (writer.PushSequence())                                   // DistributionPoint
-        using (writer.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 0, true)))   // distributionPoint [0]
-        using (writer.PushSequence(new Asn1Tag(TagClass.ContextSpecific, 0, true)))   // fullName [0] (GeneralNames)
-        {
-            writer.WriteCharacterString(
-                UniversalTagNumber.IA5String, url,
-                new Asn1Tag(TagClass.ContextSpecific, 6, false));        // URI [6]
-        }
-        return new X509Extension(new Oid("2.5.29.31"), writer.Encode(), critical: false);
-    }
 
     // --------------------------------------------------------------------
     //  Loading

@@ -45,6 +45,27 @@ internal static class CertificateUsage
         flags == X509KeyUsageFlags.None ? "None" : string.Join(Environment.NewLine,
             KuNames(flags).Select(name => $"{name}: {KuChoices.First(choice => choice.Name == name).Label}"));
 
+    internal static int IssuerLifetimeDays(X509Certificate2 issuer) =>
+        (int)Math.Floor((issuer.NotAfter.ToUniversalTime() - DateTime.UtcNow.AddHours(-1)).TotalDays);
+
+    internal static void ValidateIssuer(X509Certificate2 issuer, CertRole childRole)
+    {
+        if (!issuer.HasPrivateKey)
+            throw new CaToolException("The issuer does not contain a private key.");
+        var constraints = issuer.Extensions.OfType<X509BasicConstraintsExtension>().FirstOrDefault();
+        if (constraints?.CertificateAuthority != true)
+            throw new CaToolException("Choose a CA certificate, not a leaf certificate.");
+        if (childRole == CertRole.Subordinate && constraints.HasPathLengthConstraint && constraints.PathLengthConstraint == 0)
+            throw new CaToolException("This issuer's path length permits leaf certificates only.");
+        var usage = issuer.Extensions.OfType<X509KeyUsageExtension>().FirstOrDefault();
+        if (usage is not null && !usage.KeyUsages.HasFlag(X509KeyUsageFlags.KeyCertSign))
+            throw new CaToolException("The issuer's key usage does not permit certificate signing.");
+        if (issuer.NotBefore.ToUniversalTime() > DateTime.UtcNow || IssuerLifetimeDays(issuer) < 1)
+            throw new CaToolException("Choose an issuer that is valid now and has at least one day remaining.");
+        if (!MLDsa.IsSupported && Program.MlDsaName(issuer.PublicKey.Oid.Value ?? "") is not null)
+            throw new CaToolException("This platform cannot use the selected ML-DSA issuer.");
+    }
+
     internal static void ValidateIssuerEkus(X509Certificate2 issuer, string? eku)
     {
         var extension = issuer.Extensions.OfType<X509EnhancedKeyUsageExtension>().FirstOrDefault();

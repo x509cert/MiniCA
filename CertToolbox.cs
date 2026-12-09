@@ -119,7 +119,7 @@ internal sealed class CertToolbox(IAnsiConsole console,
             KeyUsage = string.Join(",", CertificateUsage.KuNames(CertificateUsage.Suggest(
                 role, options.KeyType, options.Eku ?? (role == CertRole.Leaf ? "serverAuth,clientAuth" : "")))),
         };
-        int maximumDays = issuer is null ? int.MaxValue : IssuerLifetimeDays(issuer);
+        int maximumDays = issuer is null ? int.MaxValue : CertificateUsage.IssuerLifetimeDays(issuer);
         options = options with
         {
             Days = AskDays(Math.Min(options.Days, maximumDays), maximumDays),
@@ -182,20 +182,7 @@ internal sealed class CertToolbox(IAnsiConsole console,
         X509Certificate2 issuer = Program.LoadIssuer(path, password);
         try
         {
-            if (!issuer.HasPrivateKey)
-                throw new CaToolException("The issuer does not contain a private key.");
-            var constraints = issuer.Extensions.OfType<X509BasicConstraintsExtension>().FirstOrDefault();
-            if (constraints?.CertificateAuthority != true)
-                throw new CaToolException("Choose a CA certificate, not a leaf certificate.");
-            if (role == CertRole.Subordinate && constraints.HasPathLengthConstraint && constraints.PathLengthConstraint == 0)
-                throw new CaToolException("This issuer's path length permits leaf certificates only.");
-            var usage = issuer.Extensions.OfType<X509KeyUsageExtension>().FirstOrDefault();
-            if (usage is not null && !usage.KeyUsages.HasFlag(X509KeyUsageFlags.KeyCertSign))
-                throw new CaToolException("The issuer's key usage does not permit certificate signing.");
-            if (issuer.NotBefore.ToUniversalTime() > DateTime.UtcNow || IssuerLifetimeDays(issuer) < 1)
-                throw new CaToolException("Choose an issuer that is valid now and has at least one day remaining.");
-            if (IsMlDsa(issuer) && !MLDsa.IsSupported)
-                throw new CaToolException("This platform cannot use the selected ML-DSA issuer.");
+            CertificateUsage.ValidateIssuer(issuer, role);
             _console.Write(new Panel(new Text($"{issuer.Subject}\n{Program.DescribePublicKey(issuer)}\nExpires {issuer.NotAfter.ToUniversalTime():u}"))
                 .Header("[cyan]Signing with[/]").Border(BoxBorder.Rounded));
             return issuer;
@@ -435,7 +422,7 @@ internal sealed class CertToolbox(IAnsiConsole console,
         return _console.Status().Spinner(Spinner.Known.Dots).Start(Markup.Escape(status), _ =>
         {
             using X509Certificate2 certificate = Program.CreateCertificate(options);
-            return Program.ExportCertificate(certificate, options.OutputPath, password);
+            return Program.ExportCertificate(certificate, options.OutputPath, password, options.IssuerPath);
         });
     }
 
@@ -609,11 +596,8 @@ internal sealed class CertToolbox(IAnsiConsole console,
         var destinations = new HashSet<string>(comparison);
         foreach (CertificateOptions option in options)
         {
-            string pfx = Path.GetFullPath(option.OutputPath);
-            string cer = Path.ChangeExtension(pfx, ".cer");
-            ValidationResult validation = ValidateOutput(pfx);
-            if (!validation.Successful) throw new CaToolException(validation.Message ?? "Invalid output path.");
-            if (!destinations.Add(pfx) || !destinations.Add(cer))
+            CertificateFiles files = Program.ResolveOutputFiles(option.OutputPath);
+            if (!destinations.Add(files.PfxPath) || !destinations.Add(files.CerPath))
                 throw new CaToolException("Output paths overlap. Choose different filenames.");
         }
         // Chain issuers are intentional dependencies; external issuers must never be overwritten.
@@ -717,8 +701,6 @@ internal sealed class CertToolbox(IAnsiConsole console,
         table.AddRow(new Text(field, new Style(Color.Grey)), new Text(value));
     private static string? NullIfEmpty(string value) => value.Length == 0 ? null : value;
     private static bool IsMlDsa(X509Certificate2 cert) => Program.MlDsaName(cert.PublicKey.Oid.Value ?? "") is not null;
-    private static int IssuerLifetimeDays(X509Certificate2 cert) =>
-        (int)Math.Floor((cert.NotAfter.ToUniversalTime() - DateTime.UtcNow.AddHours(-1)).TotalDays);
 
     private static ValidationResult ValidateSubject(string value, X500DistinguishedName? issuer = null) =>
         Validate(() =>
@@ -736,21 +718,7 @@ internal sealed class CertToolbox(IAnsiConsole console,
         Utils.SplitList(value).All(s => IPAddress.TryParse(s, out _))
         ? ValidationResult.Success() : ValidationResult.Error("Enter valid IPv4 or IPv6 addresses, separated by commas.");
 
-    internal static ValidationResult ValidateOutput(string value)
-    {
-        return Validate(() =>
-        {
-            if (Path.GetExtension(value).ToLowerInvariant() is not (".pfx" or ".p12"))
-                throw new CaToolException("Use a .pfx or .p12 filename; a separate .cer file will also be written.");
-            string path = Path.GetFullPath(value);
-            if (Path.GetFileName(path).IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
-                throw new CaToolException("The output filename contains invalid characters.");
-            if (!Program.CanUseOutputDirectory(Path.GetDirectoryName(path)!))
-                throw new CaToolException("The output directory does not exist.");
-            if (Directory.Exists(path) || Directory.Exists(Path.ChangeExtension(path, ".cer")))
-                throw new CaToolException("An output path names a directory. Choose a different filename.");
-        });
-    }
+    internal static ValidationResult ValidateOutput(string value) => Validate(() => Program.ResolveOutputFiles(value));
 
     private static ValidationResult Validate(Action action)
     {

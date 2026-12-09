@@ -100,7 +100,10 @@ Intermediate EKUs support multiple selections: TLS server, TLS client, code
 signing, email/S/MIME, time stamping, OCSP signing, Any Extended Key Usage, and
 custom OIDs. CA key usage stays `keyCertSign,crlSign`.
 
-The wizard and CLI reject requested child EKUs outside the selected issuer's
+The wizard and CLI require a currently valid signing CA with a private key.
+If its key usage extension is present, it must allow certificate signing. A CA
+with a path length of zero can issue leaves but not intermediates.
+Both modes reject requested child EKUs outside the selected issuer's
 declared EKUs. Under a restricted issuer, both leaves and further intermediates
 must carry an explicit permitted subset: omitted EKUs or Any Extended Key Usage
 are rejected. An issuer with no EKU extension or with Any Extended Key Usage
@@ -116,7 +119,8 @@ produces `Certs\MyTestCA.root.pfx` and `Certs\MyTestCA.root.cer` for a root CA.
 Any leading `CN-` is removed from the filename only; the certificate CN is unchanged.
 Invalid filename characters are replaced with `_`. A nonempty CN is required
 unless an explicit output path is supplied.
-Explicit output paths are still supported. The file picker includes certificates
+Explicit output paths must end in `.pfx` or `.p12`; the sibling `.cer` is reserved
+for the public certificate. Neither output may overwrite the issuer. The file picker includes certificates
 and PEM/PFX files in `Certs` as well as the current directory.
 
 The chain wizard creates a root, an issuing CA, and a localhost or named TLS leaf
@@ -195,8 +199,7 @@ validate the chain.
   IP address) is mirrored into the DNS SAN even when IP SANs are provided.
   Modern TLS hostname matching uses SAN, not CN. The Localhost HTTPS preset
   requires `DNS: localhost` and defaults to `IP: 127.0.0.1` and `IP: ::1`.
-- The CDP is a single `fullName` URI, DER-encoded directly; as you noted it
-  typically won't be exercised in a test setup (no CRL is published).
+- The optional CRL distribution point contains one URI. MiniCA does not publish a CRL.
 - Validity defaults: root 2 years (730 days), subordinate 1 year (365 days),
   leaf 90 days. Override with
   `-NotBefore` / `-NotAfter` / `-Days`.

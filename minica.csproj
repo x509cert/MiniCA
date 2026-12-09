@@ -8,7 +8,6 @@
     <AssemblyName>minica</AssemblyName>
     <RootNamespace>MiniCa</RootNamespace>
     <InvariantGlobalization>true</InvariantGlobalization>
-    <LangVersion>latest</LangVersion>
     <!-- Opt in to .NET 10 experimental post-quantum crypto APIs (ML-DSA / ML-KEM / SLH-DSA). -->
     <NoWarn>$(NoWarn);SYSLIB5006</NoWarn>
   </PropertyGroup>
