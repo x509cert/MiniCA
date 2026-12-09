@@ -1,4 +1,6 @@
 using System.Globalization;
+using System.ComponentModel;
+using System.Diagnostics.Eventing.Reader;
 using System.Net;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -12,7 +14,8 @@ namespace MiniCa;
 internal sealed class CertToolbox(IAnsiConsole console,
     Action<CertificateFiles, string, StoreLocation, string, bool>? importToStore = null,
     Action<X509Certificate2, string?>? openCertUi = null,
-    Func<X509Certificate2, CertificateTrustResult>? evaluateTrust = null)
+    Func<X509Certificate2, CertificateTrustResult>? evaluateTrust = null,
+    Func<DateTimeOffset, SchannelEventResult>? readSchannelEvents = null)
 {
     private const string Back = "Back";
     private const string Continue = "Continue";
@@ -87,6 +90,8 @@ internal sealed class CertToolbox(IAnsiConsole console,
         openCertUi ?? WindowsCertificateStore.OpenCertificateUi;
     private readonly Func<X509Certificate2, CertificateTrustResult> _evaluateTrust =
         evaluateTrust ?? (static cert => CertificateEngine.EvaluateTrust(cert));
+    private readonly Func<DateTimeOffset, SchannelEventResult> _readSchannelEvents =
+        readSchannelEvents ?? SchannelEventLog.Read;
 
     public static int Run()
     {
@@ -115,7 +120,7 @@ internal sealed class CertToolbox(IAnsiConsole console,
             string? action = ChooseOrBack("What would you like to make?", [
                 "Create a root CA", "Create an issuing CA", "Create a leaf certificate",
                 "Build a complete test chain", "Inspect a certificate",
-                "Visualize certificate relationships", "Exit",
+                "Visualize certificate relationships", "Start an HTTPS test server", "Clean up certificates and keys", "Exit",
             ]);
             try
             {
@@ -127,6 +132,8 @@ internal sealed class CertToolbox(IAnsiConsole console,
                     case "Build a complete test chain": CreateChain(); break;
                     case "Inspect a certificate": Inspect(); break;
                     case "Visualize certificate relationships": VisualizeRelationships(); break;
+                    case "Start an HTTPS test server": StartHttpsServerAsync().GetAwaiter().GetResult(); break;
+                    case "Clean up certificates and keys": CleanupCertificates(); break;
                     default:
                         _console.MarkupLine("[cyan]MiniCA closed.[/]");
                         return 0;
@@ -315,7 +322,7 @@ internal sealed class CertToolbox(IAnsiConsole console,
                         options = options with
                         {
                             OutputPath = Ask("Output private-key file (.pfx or .p12)",
-                                Program.DefaultOut(role, options.Subject), ValidateOutput),
+                                Program.DefaultOut(options), ValidateOutput),
                         };
                         ValidateDestinations([options]);
 
@@ -587,17 +594,17 @@ internal sealed class CertToolbox(IAnsiConsole console,
             Role = CertRole.Root,
             Subject = rootSubject,
             Days = (int)Program.DefaultLifetime(CertRole.Root).TotalDays,
-            OutputPath = Program.DefaultOut(CertRole.Root, rootSubject, directory),
         }, allowMlDsa: true, completeChain: true);
+        root = root with { OutputPath = Program.DefaultOut(root, directory) };
         var subordinate = root with
         {
             Role = CertRole.Subordinate,
             Subject = subSubject,
             Days = (int)Program.DefaultLifetime(CertRole.Subordinate).TotalDays,
-            OutputPath = Program.DefaultOut(CertRole.Subordinate, subSubject, directory),
             IssuerPath = root.OutputPath,
             PathLength = 0,
         };
+        subordinate = subordinate with { OutputPath = Program.DefaultOut(subordinate, directory) };
         var leaf = root with
         {
             Role = CertRole.Leaf,
@@ -606,9 +613,9 @@ internal sealed class CertToolbox(IAnsiConsole console,
             Eku = "serverAuth",
             IpAddresses = string.Equals(hostname, "localhost", StringComparison.OrdinalIgnoreCase) ? "127.0.0.1,::1" : null,
             Days = (int)Program.DefaultLifetime(CertRole.Leaf).TotalDays,
-            OutputPath = Program.DefaultOut(CertRole.Leaf, leafSubject, directory),
             IssuerPath = subordinate.OutputPath,
         };
+        leaf = leaf with { OutputPath = Program.DefaultOut(leaf, directory) };
         _console.MarkupLine("[grey]Default chain usage: unrestricted signing CAs and a TLS server leaf.[/]");
         while (true)
         {
@@ -715,6 +722,305 @@ internal sealed class CertToolbox(IAnsiConsole console,
                 // Esc or /back at PFX passphrase returns to the file picker.
             }
         }
+    }
+
+    internal async Task StartHttpsServerAsync()
+    {
+        _console.MarkupLine("[white]Select a leaf PFX with Server Authentication usage (RSA, ECDSA, or ML-DSA).[/]");
+        while (true)
+        {
+            string? path = PickFileOrBack("Choose a leaf server authentication PFX", "*.pfx", "*.p12");
+            if (path is null) throw new OperationCanceledException();
+            try
+            {
+                CertificateEngine.CertificateFileProbe probe = CertificateEngine.ProbeCertificateFile(path);
+                if (!probe.IsPfx)
+                    throw new CaToolException("Choose a PFX or P12 file containing the server certificate and private key.");
+                // Schannel needs a temporary key container; ephemeral Windows keys cannot serve TLS.
+                using X509Certificate2 pfxCertificate = CertificateEngine.LoadProbedCertificate(probe, () =>
+                    Password(confirm: false, label: "Server PFX passphrase (blank if none)", allowEmpty: true),
+                    X509KeyStorageFlags.DefaultKeySet);
+                HttpsTestServer.ValidateCertificate(pfxCertificate);
+                using X509Certificate2? storeCertificate = ChooseHttpsStoreCertificate(pfxCertificate, out string certificateSource);
+                if (storeCertificate is null)
+                    certificateSource += $": {Path.GetFullPath(path)}";
+                X509Certificate2 certificate = storeCertificate ?? pfxCertificate;
+                HttpsTestServer.ValidateCertificate(certificate);
+                bool mlDsa = CertificateUsage.MlDsaName(certificate.PublicKey.Oid.Value ?? "") is not null;
+                if (mlDsa)
+                    _console.MarkupLine("[yellow]ML-DSA requires TLS 1.3 and an ML-DSA-capable TLS provider and client. MLDsa.IsSupported alone does not establish TLS support.[/]");
+                int port = int.Parse(Ask("HTTPS port (0 selects an available port)", "8443", value =>
+                    int.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out int number) && number is >= 0 and <= 65535
+                        ? ValidationResult.Success()
+                        : ValidationResult.Error("Enter a port from 0 to 65535.")), CultureInfo.InvariantCulture);
+
+                HttpsTestServer server = await HttpsTestServer.StartAsync(certificate, port);
+                try
+                {
+                    await using (server)
+                    {
+                        var details = Details();
+                        Row(details, "URL", server.Address.AbsoluteUri);
+                        Row(details, "Localhost URL", $"https://localhost:{server.Address.Port}/");
+                        Row(details, "Certificate", certificate.Subject);
+                        Row(details, "Certificate source", certificateSource);
+                        CertificateTrustResult trust = _evaluateTrust(certificate);
+                        details.AddRow(new Text("Root-store trust", new Style(Color.White)),
+                            new Markup(CertificateGraphRenderer.DescribeDetailedTrust(
+                                certificate, trust.IsTrusted, trust.Reason, _console.Profile.Capabilities.Unicode)));
+                        X509KeyUsageExtension? ku = certificate.Extensions.OfType<X509KeyUsageExtension>().FirstOrDefault();
+                        Row(details, "Key usage", ku is null ? "Not present (no key-usage restriction)" :
+                            CertificateUsage.DescribeKeyUsage(ku.KeyUsages));
+                        X509EnhancedKeyUsageExtension? eku = certificate.Extensions.OfType<X509EnhancedKeyUsageExtension>().FirstOrDefault();
+                        Row(details, "EKU", eku is null ? "Not present" :
+                            string.Join(Environment.NewLine, eku.EnhancedKeyUsages.Cast<Oid>().Select(CertificateFormatter.Describe)));
+                        Row(details, "Trust check", "OS chain to a trusted root; revocation not checked.");
+                        Row(details, "SHA-256", certificate.GetCertHashString(HashAlgorithmName.SHA256));
+                        Row(details, "SHA-1 thumbprint", certificate.Thumbprint);
+                        foreach ((string label, string value) in HttpsTestServer.DescribePrivateKey(certificate))
+                            Row(details, label, value);
+                        Row(details, "OpenSSL test",
+                            $"openssl s_client -connect 127.0.0.1:{server.Address.Port} -servername localhost -showcerts{(mlDsa ? " -tls1_3" : "")}");
+                        Row(details, "curl test", $"curl.exe --ssl-no-revoke https://localhost:{server.Address.Port}/");
+                        if (mlDsa)
+                            Row(details, "ML-DSA client", "Requires an ML-DSA-capable OpenSSL build (3.5+).");
+                        Tree outline = CertificateGraphRenderer.CreateChainOutline(certificate,
+                            item => item.RawData.AsSpan().SequenceEqual(certificate.RawData) ? trust : _evaluateTrust(item),
+                            _console.Profile.Capabilities.Unicode);
+                        _console.Write(new Panel(new Rows(details, Text.Empty, outline))
+                            .Header("[bold green]HTTPS test server running[/]").Border(BoxBorder.Rounded));
+                        _console.MarkupLine("[white]Loopback only. Clients must trust the certificate chain and the URL must match a DNS/IP SAN.[/]");
+                        _console.MarkupLine("[grey]TLS algorithm support depends on the platform. No trust-store changes are made.[/]");
+                        await WaitForHttpsServerStopAsync(server);
+                    }
+                }
+                finally
+                {
+                    ShowHttpsConnections(server);
+                }
+                return;
+            }
+            catch (OperationCanceledException ex) when (ex is not AbortOperationException)
+            {
+                // Esc or /back stops a running server and returns to certificate selection.
+            }
+        }
+    }
+
+    private X509Certificate2? ChooseHttpsStoreCertificate(X509Certificate2 expected, out string source)
+    {
+        source = "PFX file (DefaultKeySet)";
+        if (!OperatingSystem.IsWindows()) return null;
+        string choice = ChooseOrBack("HTTPS certificate source",
+            ["Selected PFX", "Matching Windows store certificate", Back]) ?? throw new OperationCanceledException();
+        if (choice == "Selected PFX") return null;
+
+        _console.WriteLine($"Exact certificate thumbprint (SHA-1): {expected.Thumbprint}");
+        string location = ChooseOrBack("Windows store location", ["CurrentUser", "LocalMachine", Back])
+            ?? throw new OperationCanceledException();
+        string storeName = ChooseOrBack("Windows certificate store", ["My", "WebHosting", "Enter a store name...", Back],
+            value => value == "My" ? "My (Personal)" : value) ?? throw new OperationCanceledException();
+        if (storeName == "Enter a store name...")
+            storeName = Ask("Store name");
+        source = $@"Cert:\{location}\{storeName}";
+        return WindowsCertificateStore.LoadMatchingCertificate(expected, Enum.Parse<StoreLocation>(location), storeName);
+    }
+
+    internal async Task WaitForHttpsServerStopAsync(HttpsTestServer server)
+    {
+        _console.MarkupLine("[cyan]Press Enter to stop the HTTPS server (Esc also stops). Connections appear below as they occur.[/]");
+        HttpsTestServer.ConnectionEvent? latestFailure = null;
+        bool schannelHintShown = false;
+        while (true)
+        {
+            latestFailure = ShowHttpsConnections(server) ?? latestFailure;
+            if (latestFailure is not null && OperatingSystem.IsWindows() && !schannelHintShown)
+            {
+                _console.MarkupLine("[cyan]Press S to display Windows System / Schannel events for the latest TLS failure (server stays running).[/]");
+                schannelHintShown = true;
+            }
+            if (_console.Input.IsKeyAvailable())
+            {
+                ConsoleKeyInfo? key = await _console.Input.ReadKeyAsync(intercept: true, CancellationToken.None);
+                if (key?.Key == ConsoleKey.Enter) return;
+                if (key?.Key == ConsoleKey.Escape) throw new OperationCanceledException();
+                if (key?.Key == ConsoleKey.S && OperatingSystem.IsWindows())
+                {
+                    if (latestFailure is null)
+                        _console.MarkupLine("[grey]No TLS failure has been captured yet.[/]");
+                    else
+                        ShowSchannelEvents(latestFailure.Timestamp);
+                }
+            }
+            await Task.Delay(50);
+        }
+    }
+
+    private HttpsTestServer.ConnectionEvent? ShowHttpsConnections(HttpsTestServer server)
+    {
+        HttpsTestServer.ConnectionEvent? latestFailure = null;
+        while (server.ReadConnectionEvent() is HttpsTestServer.ConnectionEvent entry)
+        {
+            if (!entry.Succeeded) latestFailure = entry;
+            string message = string.Join(' ', entry.Message.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+            string time = entry.Timestamp.ToString("HH:mm:ss.fff", CultureInfo.InvariantCulture);
+            _console.Write(new Text($"[{time}] HTTPS connection {(entry.Succeeded ? "success" : "failed")}: {message}",
+                new Style(entry.Succeeded ? Color.Green : Color.Red)) { Overflow = Overflow.Ellipsis });
+            _console.WriteLine();
+        }
+        return latestFailure;
+    }
+
+    internal void ShowSchannelEvents(DateTimeOffset failureTime)
+    {
+        string FormatTime(DateTimeOffset time) => time.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss.fffffff zzz", CultureInfo.InvariantCulture);
+        _console.WriteLine($"Windows System / Source=Schannel; TLS failure: {FormatTime(failureTime)}");
+        _console.WriteLine($"Window: {FormatTime(failureTime - SchannelEventLog.CorrelationWindow)} to {FormatTime(failureTime + SchannelEventLog.CorrelationWindow)} (+/-2 seconds). Server PID: {Environment.ProcessId}.");
+        _console.MarkupLine("[grey]Time correlation only; events can belong to other connections/processes. Schannel logging may be disabled or delayed; S retries the same failure time.[/]");
+        try
+        {
+            SchannelEventResult result = _readSchannelEvents(failureTime);
+            if (result.Events.Count == 0)
+                _console.MarkupLine("[yellow]No Schannel System events found in this time window.[/]");
+            foreach (SchannelSystemEvent entry in result.Events.OrderBy(entry => entry.Timestamp))
+            {
+                string delta = (entry.Timestamp - failureTime).TotalMilliseconds.ToString("+0.000;-0.000;0.000", CultureInfo.InvariantCulture);
+                _console.Write(new Text(
+                    $"{FormatTime(entry.Timestamp)} ({delta} ms) | Event ID {entry.Id} | Record {entry.RecordId} | PID {entry.ProcessId} | {entry.Level}\n{entry.Message}",
+                    new Style(Color.Yellow)));
+                _console.WriteLine();
+            }
+            if (result.Truncated)
+                _console.MarkupLine("[yellow]Only the latest 50 matching events are shown.[/]");
+        }
+        catch (Exception ex) when (ex is EventLogException or UnauthorizedAccessException or
+            System.Security.SecurityException or Win32Exception or PlatformNotSupportedException or CaToolException)
+        {
+            _console.Write(new Text($"Could not read Windows System / Schannel events: {ex.Message}", new Style(Color.Red)));
+            _console.WriteLine();
+        }
+    }
+
+    internal void CleanupCertificates()
+    {
+        string folder = Ask("Certificate cleanup folder", Directory.Exists(Program.OutputDirectory) ? Program.OutputDirectory : ".",
+            value => Directory.Exists(value) ? ValidationResult.Success() : ValidationResult.Error("Directory not found."));
+        _console.MarkupLine("[grey]Top-level files only. Subfolders, links, and unrelated Windows certificates/keys are not deleted.[/]");
+        List<string> passwords = [];
+        CertificateCleanup plan = CertificateCleanup.Scan(folder, passwords);
+        while (plan.LockedPfxCount > 0)
+        {
+            if (passwords.Count > 0 && !Confirm("Some PFX files could not be inspected. Try another passphrase?", defaultValue: false))
+                break;
+            string password = Password(confirm: false, label: "PFX passphrase (blank skips inspection of locked PFX files)", allowEmpty: true);
+            if (password.Length == 0) break;
+            passwords.Add(password);
+            plan = CertificateCleanup.Scan(folder, passwords);
+        }
+
+        Dictionary<string, string> labels = [];
+        Dictionary<string, CleanupFile> files = [];
+        Dictionary<string, WindowsStoreEntry> entries = [];
+        Dictionary<string, WindowsKeyReference> keys = [];
+        foreach (CleanupFile file in plan.Files)
+        {
+            string id = "F" + files.Count.ToString(CultureInfo.InvariantCulture);
+            files.Add(id, file);
+            labels.Add(id, $"FILE: {file.Path} — {file.Description}");
+        }
+        foreach (WindowsStoreEntry entry in plan.StoreEntries)
+        {
+            string id = "S" + entries.Count.ToString(CultureInfo.InvariantCulture);
+            entries.Add(id, entry);
+            labels.Add(id, $"STORE: {entry.Id}");
+        }
+        foreach (WindowsKeyReference key in plan.Keys)
+        {
+            string id = "K" + keys.Count.ToString(CultureInfo.InvariantCulture);
+            keys.Add(id, key);
+            bool shared = plan.Inventory.Entries.Any(entry => entry.Key?.Id == key.Id &&
+                !plan.Certificates.Any(certificate => certificate.Fingerprint == entry.Fingerprint));
+            labels.Add(id, $"KEY{(shared ? " (shared; retained)" : "")}: {key.Description}");
+        }
+
+        var groups = new List<(string Title, string[] Choices)>();
+        var preview = new Tree("[bold cyan]Cleanup preview: " + Markup.Escape(plan.Folder) + "[/]");
+        foreach (CleanupCertificate certificate in plan.Certificates)
+        {
+            string title = $"{certificate.Subject} | {certificate.PublicKey} | SHA-256: {certificate.Fingerprint}";
+            string[] choices = [
+                .. files.Where(pair => pair.Value.Certificates.Contains(certificate.Fingerprint)).Select(pair => pair.Key),
+                .. entries.Where(pair => pair.Value.Fingerprint == certificate.Fingerprint).Select(pair => pair.Key),
+                .. keys.Where(pair => plan.StoreEntries.Any(entry =>
+                    entry.Fingerprint == certificate.Fingerprint && entry.Key?.Id == pair.Value.Id)).Select(pair => pair.Key),
+            ];
+            groups.Add((title, choices));
+            TreeNode node = preview.AddNode(new Text(title));
+            foreach (string id in choices) node.AddNode(new Text(labels[id]));
+        }
+        string[] unpaired = [.. files.Where(pair => pair.Value.Certificates.Count == 0).Select(pair => pair.Key)];
+        if (unpaired.Length > 0)
+        {
+            groups.Add(("Unmatched files (file deletion only)", unpaired));
+            TreeNode node = preview.AddNode(new Text("Unmatched files (file deletion only)"));
+            foreach (string id in unpaired) node.AddNode(new Text(labels[id]));
+        }
+        _console.Write(preview);
+        foreach (string warning in plan.Warnings)
+        {
+            _console.Write(new Text(warning, new Style(Color.Yellow)));
+            _console.WriteLine();
+        }
+        if (labels.Count == 0)
+        {
+            _console.MarkupLine("[grey]No cleanup targets found. No changes made.[/]");
+            return;
+        }
+
+        string? mode = ChooseOrBack("Cleanup mode", ["Review each certificate/file", "Delete all listed matches", Back]);
+        if (mode is null) return;
+        HashSet<string> selected = [];
+        if (mode == "Delete all listed matches")
+            selected.UnionWith(labels.Keys);
+        else
+        {
+            HashSet<string> reviewed = [];
+            foreach ((string title, string[] choices) in groups)
+            {
+                string[] remaining = [.. choices.Where(id => !reviewed.Contains(id))];
+                if (remaining.Length == 0) continue;
+                string[]? chosen = CheckboxesOrBack(title, remaining, remaining,
+                    id => labels.TryGetValue(id, out string? label) ? label : id);
+                if (chosen is null) return;
+                selected.UnionWith(chosen);
+                reviewed.UnionWith(remaining);
+            }
+        }
+        if (selected.Count == 0 || !Confirm($"Delete {selected.Count} selected file/store/key target(s)?", defaultValue: false))
+        {
+            _console.MarkupLine("[grey]No changes made.[/]");
+            return;
+        }
+        CleanupResult result = plan.Delete(new CleanupSelection(
+            selected.Where(files.ContainsKey).Select(id => files[id].Path).ToHashSet(StringComparer.OrdinalIgnoreCase),
+            selected.Where(entries.ContainsKey).Select(id => entries[id].Id).ToHashSet(StringComparer.OrdinalIgnoreCase),
+            selected.Where(keys.ContainsKey).Select(id => keys[id].Id).ToHashSet(StringComparer.Ordinal)));
+        foreach (string message in result.Deleted)
+        {
+            _console.Write(new Text("Deleted: " + message, new Style(Color.Green)));
+            _console.WriteLine();
+        }
+        foreach (string message in result.Retained)
+        {
+            _console.Write(new Text("Retained: " + message, new Style(Color.Yellow)));
+            _console.WriteLine();
+        }
+        foreach (string message in result.Errors)
+        {
+            _console.Write(new Text("Cleanup error: " + message, new Style(Color.Red)));
+            _console.WriteLine();
+        }
+        _console.MarkupLine($"[{(result.Errors.Count == 0 ? "green" : "red")}]Cleanup finished: {result.Deleted.Count} deleted, {result.Retained.Count} retained, {result.Errors.Count} error(s).[/]");
     }
 
     private void VisualizeRelationships()
@@ -881,7 +1187,7 @@ internal sealed class CertToolbox(IAnsiConsole console,
         Row(identity, "Valid from (UTC)", cert.NotBefore.ToUniversalTime().ToString("u", CultureInfo.InvariantCulture));
         Row(identity, "Valid until (UTC)", cert.NotAfter.ToUniversalTime().ToString("u", CultureInfo.InvariantCulture));
         identity.AddRow(new Text("Trust", new Style(Color.White)),
-            new Markup(CertificateGraphRenderer.DescribeDetailedTrust(trust.IsTrusted, trust.Reason, unicode)));
+            new Markup(CertificateGraphRenderer.DescribeDetailedTrust(cert, trust.IsTrusted, trust.Reason, unicode)));
         identity.AddEmptyRow();
         identity.AddRow(new Markup("[cyan]Keys & fingerprints[/]"), Text.Empty);
         Row(identity, "Public key", $"{Program.DescribePublicKey(cert)} ({cert.PublicKey.EncodedKeyValue.RawData.Length} bytes)");

@@ -129,7 +129,14 @@ internal static class CertificateGraphRenderer
         }
         else
         {
-            List<string> lines = [title, FormatCompactDetailLine(node, rootDirectory)];
+            List<string> lines =
+            [
+                title,
+                FormatCompactDetailLine(node, rootDirectory),
+                $"[grey70]SHA-256: {cert.GetCertHashString(HashAlgorithmName.SHA256)}[/]",
+            ];
+            if (node.IsTrusted)
+                lines.Add($"[grey70]{Markup.Escape(WindowsCertificateStore.DescribeLocations(cert))}[/]");
             if (node.Warnings.Count > 0)
                 lines.Add($"[bold red]![/] [yellow]{string.Join("; ", node.Warnings.Select(Markup.Escape))}[/]");
             content = new Markup(string.Join("\n", lines));
@@ -190,8 +197,9 @@ internal static class CertificateGraphRenderer
         List<(string, string)> fields =
         [
             ("Key", DescribeDetailedKey(node)),
+            ("SHA-256", $"[grey70]{cert.GetCertHashString(HashAlgorithmName.SHA256)}[/]"),
             ("Validity", DescribeDetailedValidity(cert, now)),
-            ("Trust", DescribeDetailedTrust(node.IsTrusted, node.TrustReason, unicode)),
+            ("Trust", DescribeDetailedTrust(cert, node.IsTrusted, node.TrustReason, unicode)),
             ("Signature", DescribeDetailedSignature(node)),
             ("Constraints", DescribeDetailedConstraints(node)),
         ];
@@ -226,6 +234,45 @@ internal static class CertificateGraphRenderer
         return fields;
     }
 
+    internal static Tree CreateChainOutline(X509Certificate2 leaf,
+        Func<X509Certificate2, CertificateTrustResult> evaluateTrust, bool unicode,
+        IEnumerable<X509Certificate2>? extraCertificates = null)
+    {
+        using var chain = new X509Chain();
+        List<X509Certificate2> certificates = [leaf];
+        string? warning = null;
+        try
+        {
+            CertificateEngine.ConfigureInspectionChain(chain, leaf, extraCertificates);
+            chain.Build(leaf);
+            if (chain.ChainElements.Count > 0)
+                certificates = [.. chain.ChainElements.Cast<X509ChainElement>().Select(element => element.Certificate).Reverse()];
+            if (chain.ChainStatus.Any(status => (status.Status & X509ChainStatusFlags.PartialChain) != 0))
+                warning = $"Unresolved issuer: {certificates[0].Issuer}";
+        }
+        catch (Exception ex) when (ex is CryptographicException or NotSupportedException)
+        {
+            warning = $"Could not resolve the certificate chain: {ex.Message}";
+        }
+
+        var tree = new Tree("[bold cyan]Certificate chain (OS-resolved, root to leaf)[/]");
+        IHasTreeNodes parent = warning is null ? tree :
+            tree.AddNode(new Text(warning, new Style(Color.Yellow)));
+        foreach (X509Certificate2 certificate in certificates)
+        {
+            CertificateTrustResult trust = evaluateTrust(certificate);
+            var content = new Rows(
+                new Text($"CN: {Utils.ExtractCn(certificate.SubjectName) ?? "(not present)"}", new Style(Color.White, decoration: Decoration.Bold)),
+                new Text($"Key: {CertificateFormatter.DescribePublicKey(certificate)}"),
+                new Markup($"Trust: {DescribeDetailedTrust(certificate, trust.IsTrusted, trust.Reason, unicode)}"),
+                new Text($"SHA-256: {certificate.GetCertHashString(HashAlgorithmName.SHA256)}"),
+                new Text($"KU: {FormatDetailedKeyUsage(certificate) ?? "Not present or empty"}"),
+                new Text($"EKU: {FormatDetailedEku(certificate) ?? "Not present or empty"}"));
+            parent = parent.AddNode(content);
+        }
+        return tree;
+    }
+
     private static string DescribeDetailedKey(CertificateNode node)
     {
         string keyDesc = CertificateFormatter.DescribePublicKey(node.Certificate);
@@ -243,11 +290,11 @@ internal static class CertificateGraphRenderer
         return $"[grey70]{Markup.Escape($"{keyDesc} ({details}) — {keyState}")}[/]";
     }
 
-    internal static string DescribeDetailedTrust(bool isTrusted, string? reason, bool unicode)
+    internal static string DescribeDetailedTrust(X509Certificate2 certificate, bool isTrusted, string? reason, bool unicode)
     {
         string mark = FormatTrustMark(isTrusted, unicode);
         if (isTrusted)
-            return $"{mark} [green]Trusted by OS trust store[/]";
+            return $"{mark} [green]Trusted by OS trust store[/]\n[grey70]{Markup.Escape(WindowsCertificateStore.DescribeLocations(certificate))}[/]";
 
         string detail = string.IsNullOrWhiteSpace(reason) ? "" : $" [grey70]({Markup.Escape(reason)})[/]";
         return $"{mark} [red]Not trusted[/]{detail}";

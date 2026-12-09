@@ -229,16 +229,17 @@ internal static class Utils
             SIGNING / OUTPUT
               -Issuer          <ca.pfx>               required for -Subord / -Leaf
               -IssuerPassword  <pw>                   prompted if omitted
-              -Out             <out.pfx>              default: Certs\<CN-no-spaces>.<role>.pfx; also writes a sibling .cer
+              -Out             <out.pfx>              default: Certs\<CN-no-spaces>.<role>.<key>.pfx; also writes a sibling .cer
                                                      role: root, intermediate, or leaf
+                                                     key: rsa<bits>, ecdsa<curve-bits>, or mldsa<44|65|87>; explicit paths are unchanged
               -Password        <pw>                   prompted (with confirm) if omitted
 
             EXAMPLES
               minica -Root -Subject "CN=PQ Root CA" -KeyType ML-DSA
-              minica -Subord -Issuer Certs\PQRootCA.root.pfx -Subject "CN=PQ Issuing CA" -KeyType ECC
-              minica -Leaf -Issuer Certs\PQIssuingCA.intermediate.pfx -Subject "CN=test.local" -Dns test.local,www.test.local \
+              minica -Subord -Issuer Certs\PQRootCA.root.mldsa87.pfx -Subject "CN=PQ Issuing CA" -KeyType ECC
+              minica -Leaf -Issuer Certs\PQIssuingCA.intermediate.ecdsa384.pfx -Subject "CN=test.local" -Dns test.local,www.test.local \
                      -Cdp http://crl.test.local/sub.crl
-              minica -Dump Certs\test.local.leaf.pfx
+              minica -Dump Certs\test.local.leaf.ecdsa384.pfx
               minica -Tree Certs                     visualize certificate relationships in a folder
 
             ML-DSA EXAMPLES (post-quantum, FIPS 204)
@@ -249,11 +250,11 @@ internal static class Utils
 
               # Full post-quantum chain using role defaults: 87 -> 65 -> 44
               minica -Root   -KeyType ML-DSA -Subject "CN=PQ Root CA"
-              minica -Subord -KeyType ML-DSA -Issuer Certs\PQRootCA.root.pfx -Subject "CN=PQ Issuing CA"
-              minica -Leaf   -KeyType ML-DSA -Issuer Certs\PQIssuingCA.intermediate.pfx -Subject "CN=test.local" -Dns test.local
+              minica -Subord -KeyType ML-DSA -Issuer Certs\PQRootCA.root.mldsa87.pfx -Subject "CN=PQ Issuing CA"
+              minica -Leaf   -KeyType ML-DSA -Issuer Certs\PQIssuingCA.intermediate.mldsa65.pfx -Subject "CN=test.local" -Dns test.local
 
               # Confirm the leaf public key is ML-DSA-44 (its issuer signs with ML-DSA-65)
-              minica -Dump Certs\test.local.leaf.pfx
+              minica -Dump Certs\test.local.leaf.mldsa44.pfx
             """);
     }
 }

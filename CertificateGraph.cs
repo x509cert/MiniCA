@@ -208,9 +208,11 @@ internal sealed class CertificateGraph : IDisposable
             node.Certificate.Dispose();
     }
 
-    private static List<X509Certificate2> LoadPublicFile(string path, IReadOnlyList<string> pfxPasswords)
+    private static List<X509Certificate2> LoadPublicFile(string path, IReadOnlyList<string> pfxPasswords) =>
+        LoadPublicFile(File.ReadAllBytes(path), pfxPasswords);
+
+    internal static List<X509Certificate2> LoadPublicFile(byte[] raw, IReadOnlyList<string> pfxPasswords)
     {
-        byte[] raw = File.ReadAllBytes(path);
         string text = Encoding.UTF8.GetString(raw);
         if (text.Contains("-----BEGIN CERTIFICATE-----", StringComparison.Ordinal))
         {

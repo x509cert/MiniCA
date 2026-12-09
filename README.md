@@ -61,6 +61,7 @@ Certificate testing toolbox. For testing and educational purposes only. DO NOT u
   Build a complete test chain
   Inspect a certificate
   Visualize certificate relationships
+  Start an HTTPS test server
   Exit
 ```
 
@@ -120,8 +121,13 @@ the requested purpose.
 
 Certificate creation defaults to the `Certs` folder, created when needed.
 Filenames use the subject CN with whitespace removed, followed by `.root`,
-`.intermediate`, or `.leaf`, then the extension. For example, `CN=My Test CA`
-produces `Certs\MyTestCA.root.pfx` and `Certs\MyTestCA.root.cer` for a root CA.
+`.intermediate`, or `.leaf`, then the public-key algorithm and size, then the
+extension. For example, an ECDSA P-384 root with `CN=My Test CA` produces
+`Certs\MyTestCA.root.ecdsa384.pfx` and `Certs\MyTestCA.root.ecdsa384.cer`.
+RSA tags include the modulus size in bits (such as `rsa3072`); ECDSA tags use
+the curve size in bits (`ecdsa256`, `ecdsa384`, `ecdsa521`). ML-DSA tags use
+the parameter set (`mldsa44`, `mldsa65`, `mldsa87`), not a bit size.
+Tags describe the subject's public key, not the issuer's signing key.
 Any leading `CN-` is removed from the filename only; the certificate CN is unchanged.
 Invalid filename characters are replaced with `_`. A nonempty CN is required
 unless an explicit output path is supplied.
@@ -154,6 +160,101 @@ in one box. Public-key types include the encoded key value's size in bytes,
 excluding the certificate/PFX wrapper. On Windows, `.cer`/`.crt` paths render as
 clickable terminal links and CertToolbox offers to open the inspected
 certificate in the native Windows Certificate Viewer.
+The normal inspector and both detailed and compact relationship trees show each
+certificate's full SHA-256 fingerprint.
+
+### HTTPS test server
+
+Choose **Start an HTTPS test server**, select a leaf `.pfx`/`.p12`, and enter
+its passphrase and a port (default **8443**; **0** picks an available port).
+The certificate must be currently valid, include its private
+key, and explicitly allow **Server Authentication**
+(`serverAuth`). If key usage is present, it must allow digital signatures.
+Directly below the certificate subject, the running-server box shows OS
+root-store chain trust (including failure reasons), Key Usage, and all EKUs.
+The box also includes a compact root-to-leaf outline of the OS-resolved chain.
+Each certificate shows its CN, public-key type/size, trust status, SHA-256
+fingerprint, KU, and EKU. An unresolved issuer is explicitly marked if the
+local OS cannot construct the complete chain.
+The trust check does not check revocation and does not change any stores;
+OpenSSL and other clients may use a different trust store.
+
+On Windows, after choosing a PFX, select either the PFX instance (the default)
+or its exact matching certificate from a Windows store. Choose CurrentUser or
+LocalMachine, then My (Personal), WebHosting, or a custom store name. Matching
+uses the complete certificate, never just the CN, and requires a private-key
+association; a failed store selection does not silently fall back to the PFX.
+The selected instance is kept alive until the server stops. The running-server
+box shows the actual source, SHA-1 thumbprint (for Windows store lookup), and
+CNG provider, key name, `IsEphemeral`, and user/machine scope where available.
+This enables PFX-versus-store diagnostics without automatically persisting keys
+or changing trusted roots; it does not add missing TLS-provider support.
+
+The server uses ASP.NET Core Kestrel, binds only to IPv4 loopback, and serves a
+basic HTTPS test page without exposing local files. Open the displayed
+`https://127.0.0.1:8443/` or `https://localhost:8443/` URL. Use a certificate
+with matching IP/DNS SANs, such as the **Localhost HTTPS** preset. Clients
+still need to trust the issuer chain; the server does not install certificates
+or bypass validation. **ML-DSA certificates are allowed and require TLS 1.3**,
+with an ML-DSA-capable OS/TLS provider and client. `MLDsa.IsSupported` only
+checks cryptographic API support, not TLS interoperability. RSA and ECDSA
+certificates retain the default TLS protocol settings.
+The running-server box includes an `openssl s_client` command using the actual
+listening port, for example:
+
+```powershell
+openssl s_client -connect 127.0.0.1:8443 -servername localhost -showcerts
+```
+
+For ML-DSA it adds `-tls1_3`; use an ML-DSA-capable OpenSSL build (3.5+).
+Adjust `-servername` for a different hostname. This is a handshake diagnostic:
+`s_client` continues after certificate verification errors, so connecting does
+not by itself demonstrate certificate trust.
+
+Connections are logged live as single lines with local timestamps (`HH:mm:ss.fff`),
+captured when each event occurs: successful TLS handshakes appear
+in green with the client IP/port, TLS version, and cipher suite; Kestrel failures,
+including TLS-provider errors, appear in red. Long lines are shortened to fit
+the terminal. Accepting a certificate does not guarantee client compatibility.
+After a failure on Windows, press **S** to display System log events whose
+source is **Schannel**, within two seconds either side of the captured failure
+timestamp. The server stays running. Event timestamps, millisecond offsets,
+event/record IDs, process IDs, levels, and messages are shown. This is time
+correlation, not proof that an event belongs to this connection; exact timestamp
+equality would miss independently timestamped events. **S** can retry the same
+failure if event-log delivery is delayed. No matches and event-log access errors
+are reported explicitly; Schannel logging settings are not changed.
+Trusted certificates also show exact matches in accessible CurrentUser and
+LocalMachine Windows certificate stores, including whether each stored copy has
+a private-key association. These are logical store paths; user stores can inherit
+machine entries. A trusted chain does not mean the leaf itself is installed:
+file-only certificates are reported as having no matching store entry.
+Press **Enter** to stop and return to the menu, or **Esc** to stop and choose
+another certificate. The .NET 10 SDK includes the required ASP.NET Core runtime;
+framework-dependent deployments also need that runtime installed.
+
+### Certificate cleanup
+
+Choose **Clean up certificates and keys**, then enter a folder. The preview
+lists recognized top-level certificate/private-key files, exact matching
+CurrentUser/LocalMachine Windows store entries, and their associated named
+private-key containers. Subfolders, links, unknown files, and unrelated store
+certificates/keys are left alone. Nothing is matched by CN or filename alone.
+
+**Review each certificate/file** lets you independently select its PFX, CER,
+other recognized files, store entries, and keys. Shared file/key targets are
+offered only once. **Delete all listed matches** selects everything in the
+preview without per-certificate prompts. Both modes require a final confirmation
+(default No); cancelling makes no changes.
+
+Enter PFX passphrases to identify their certificates and store matches.
+Uninspected PFX and standalone PEM private-key files are explicitly marked
+file-only targets; deleting them does not imply their store entries were found.
+Shared keys remain while any retained certificate references them. Key deletion
+requires a complete store inventory. Files changed since preview are not deleted,
+and affected files are retained if store/key cleanup fails. Access errors are
+reported rather than silently ignored; LocalMachine changes may require elevation.
+Cleanup removes named key containers, not just certificate-store entries.
 
 ### Certificate relationship tree (`-Tree`)
 
@@ -226,17 +327,17 @@ dotnet test .\minica.sln
 minica -Root -Subject "CN=PQ Root CA" -KeyType ML-DSA
 
 # 2. ECDSA P-384 issuing CA signed by the root
-minica -Subord -Issuer Certs\PQRootCA.root.pfx -Subject "CN=PQ Issuing CA" \
+minica -Subord -Issuer Certs\PQRootCA.root.mldsa87.pfx -Subject "CN=PQ Issuing CA" \
        -KeyType ECC -Curve nistP384 -PathLength 0
 
 # 3. RSA leaf signed by the issuing CA, with SAN + CDP
-minica -Leaf -Issuer Certs\PQIssuingCA.intermediate.pfx -Subject "CN=test.local" \
+minica -Leaf -Issuer Certs\PQIssuingCA.intermediate.ecdsa384.pfx -Subject "CN=test.local" \
        -KeyType RSA -KeySize 3072 \
        -Dns test.local,www.test.local \
        -Cdp http://crl.test.local/sub.crl
 
 # 4. inspect
-minica -Dump Certs\test.local.leaf.pfx
+minica -Dump Certs\test.local.leaf.rsa3072.pfx
 ```
 
 Each create writes both the `.pfx` (private key, AES-256 PKCS#12) and a sibling

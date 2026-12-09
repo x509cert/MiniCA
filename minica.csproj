@@ -21,6 +21,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <PackageReference Include="Spectre.Console" Version="0.57.2" />
   </ItemGroup>
  

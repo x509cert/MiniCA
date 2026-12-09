@@ -261,9 +261,9 @@ internal static class CertificateEngine
              Directory.Exists(Path.GetDirectoryName(fullPath)) && !File.Exists(fullPath));
     }
 
-    internal static string DefaultOut(CertRole role, string subject, string directory = OutputDirectory)
+    internal static string DefaultOut(CertificateOptions options, string directory = OutputDirectory)
     {
-        string? commonName = Utils.ExtractCn(Utils.ParseDistinguishedName(subject));
+        string? commonName = Utils.ExtractCn(Utils.ParseDistinguishedName(options.Subject));
         if (string.IsNullOrWhiteSpace(commonName))
             throw new CaToolException("A subject CN is required to generate an output filename. Specify an output path instead.");
         char[] invalid = Path.GetInvalidFileNameChars();
@@ -273,13 +273,26 @@ internal static class CertificateEngine
             name = name[3..];
         if (name.Length == 0)
             throw new CaToolException("The subject CN is empty after removing CN-. Specify an output path instead.");
-        string kind = role switch
+        string kind = options.Role switch
         {
             CertRole.Root => "root",
             CertRole.Subordinate => "intermediate",
             _ => "leaf",
         };
-        return Path.Combine(directory, $"{name}.{kind}.pfx");
+        string algorithm = options.KeyType switch
+        {
+            KeyType.Rsa => $"rsa{options.KeySize.ToString(CultureInfo.InvariantCulture)}",
+            KeyType.Ecc => ParseCurve(options.Curve).Oid.Value switch
+            {
+                "1.2.840.10045.3.1.7" => "ecdsa256",
+                "1.3.132.0.34" => "ecdsa384",
+                "1.3.132.0.35" => "ecdsa521",
+                _ => throw new CaToolException($"unknown curve '{options.Curve}'."),
+            },
+            KeyType.MlDsa => $"mldsa{(options.MlDsaLevel ?? DefaultMlDsaLevel(options.Role)).ToString(CultureInfo.InvariantCulture)}",
+            _ => throw new CaToolException("unknown key type."),
+        };
+        return Path.Combine(directory, $"{name}.{kind}.{algorithm}.pfx");
     }
 
     // --------------------------------------------------------------------
@@ -311,7 +324,8 @@ internal static class CertificateEngine
         }
     }
 
-    internal static X509Certificate2 LoadProbedCertificate(CertificateFileProbe probe, Func<string> getPassword)
+    internal static X509Certificate2 LoadProbedCertificate(CertificateFileProbe probe, Func<string> getPassword,
+        X509KeyStorageFlags? keyStorageFlags = null)
     {
         if (probe.IsPfx)
         {
@@ -319,8 +333,8 @@ internal static class CertificateEngine
             try
             {
                 return probe.Raw is not null
-                    ? X509CertificateLoader.LoadPkcs12(probe.Raw, password, EphemeralKeyStorageFlags, PfxLoaderLimits)
-                    : X509CertificateLoader.LoadPkcs12FromFile(probe.Path, password, EphemeralKeyStorageFlags, PfxLoaderLimits);
+                    ? X509CertificateLoader.LoadPkcs12(probe.Raw, password, keyStorageFlags ?? EphemeralKeyStorageFlags, PfxLoaderLimits)
+                    : X509CertificateLoader.LoadPkcs12FromFile(probe.Path, password, keyStorageFlags ?? EphemeralKeyStorageFlags, PfxLoaderLimits);
             }
             catch (CryptographicException ex)
             {
@@ -362,11 +376,9 @@ internal static class CertificateEngine
             ?? Utils.PromptOnce($"Passphrase for '{Path.GetFileName(path)}' (blank if none): ", allowEmpty: true));
     }
 
-    internal static CertificateTrustResult EvaluateTrust(
-        X509Certificate2 cert,
+    internal static void ConfigureInspectionChain(X509Chain chain, X509Certificate2 cert,
         IEnumerable<X509Certificate2>? extraCertificates = null)
     {
-        using var chain = new X509Chain();
         chain.ChainPolicy.TrustMode = X509ChainTrustMode.System;
         chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
         chain.ChainPolicy.DisableCertificateDownloads = true;
@@ -380,6 +392,14 @@ internal static class CertificateEngine
                     chain.ChainPolicy.ExtraStore.Add(extra);
             }
         }
+    }
+
+    internal static CertificateTrustResult EvaluateTrust(
+        X509Certificate2 cert,
+        IEnumerable<X509Certificate2>? extraCertificates = null)
+    {
+        using var chain = new X509Chain();
+        ConfigureInspectionChain(chain, cert, extraCertificates);
 
         try
         {

@@ -111,9 +111,9 @@ internal static class Program
         int? pathLength = a.Get("PathLength", "PathLen") is string pl ? Utils.ParseInt(pl, "PathLength") : null;
         string? issuerPath = role == CertRole.Root ? null : a.Require("Issuer");
         string? issuerPassword = role == CertRole.Root ? null : a.Get("IssuerPassword", "IssuerPass");
-        string outPath = a.Get("Out", "Output") ?? DefaultOut(role, subject);
+        string? outPath = a.Get("Out", "Output");
 
-        return new CertificateOptions
+        var options = new CertificateOptions
         {
             Role = role,
             Subject = subject,
@@ -126,7 +126,6 @@ internal static class Program
             Days = days,
             IssuerPath = issuerPath,
             IssuerPassword = issuerPassword,
-            OutputPath = outPath,
             DnsNames = a.Get("Dns", "DnsName"),
             IpAddresses = a.Get("Ip", "IpAddress"),
             Eku = a.Get("Eku", "ExtendedKeyUsage"),
@@ -134,6 +133,7 @@ internal static class Program
             Cdp = a.Get("Cdp", "Crl"),
             PathLength = pathLength,
         };
+        return options with { OutputPath = outPath ?? DefaultOut(options) };
     }
 
     private static int DoCreate(ArgMap a, CertRole role)
@@ -250,5 +250,8 @@ internal static class Program
         CertificateEngine.CanUseOutputDirectory(path);
 
     internal static string DefaultOut(CertRole role, string subject, string directory = OutputDirectory) =>
-        CertificateEngine.DefaultOut(role, subject, directory);
+        DefaultOut(new CertificateOptions { Role = role, Subject = subject }, directory);
+
+    internal static string DefaultOut(CertificateOptions options, string directory = OutputDirectory) =>
+        CertificateEngine.DefaultOut(options, directory);
 }

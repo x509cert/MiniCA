@@ -98,6 +98,8 @@ public sealed class CertificateGraphTests : IDisposable
         Assert.Contains("CN=Graph Test Issuing CA", console.Output);
         Assert.Contains("CN=api.example.test", console.Output);
         Assert.Contains("CN=web.example.test", console.Output);
+        foreach (X509Certificate2 certificate in new[] { root, sub, leaf1, leaf2 })
+            Assert.Contains(certificate.GetCertHashString(HashAlgorithmName.SHA256), console.Output);
         Assert.Contains("pathLen=0", console.Output);
         Assert.Contains("AKI+sig ok", console.Output);
         Assert.Contains("4 encrypted .pfx/.p12 files skipped", console.Output);
@@ -460,7 +462,7 @@ public sealed class CertificateGraphTests : IDisposable
         console.Input.PushTextWithEnter("n"); // recursive
         console.Input.PushTextWithEnter("n"); // detailed
         if (OperatingSystem.IsWindows()) console.Input.PushTextWithEnter("n"); // decline Windows Certificate Viewer
-        for (int i = 0; i < 6; i++) console.Input.PushKey(ConsoleKey.DownArrow);
+        for (int i = 0; i < 8; i++) console.Input.PushKey(ConsoleKey.DownArrow);
         console.Input.PushKey(ConsoleKey.Enter);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
@@ -508,7 +510,7 @@ public sealed class CertificateGraphTests : IDisposable
         console.Input.PushTextWithEnter("y"); // enter additional passphrase for the second PFX
         console.Input.PushTextWithEnter(secondPassphrase);
         if (OperatingSystem.IsWindows()) console.Input.PushTextWithEnter("n"); // decline Windows Certificate Viewer
-        for (int i = 0; i < 6; i++) console.Input.PushKey(ConsoleKey.DownArrow);
+        for (int i = 0; i < 8; i++) console.Input.PushKey(ConsoleKey.DownArrow);
         console.Input.PushKey(ConsoleKey.Enter);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
@@ -633,6 +635,7 @@ public sealed class CertificateGraphTests : IDisposable
         CertificateGraphRenderer.Render(detailedConsole, graph, detailed: true);
         Assert.Contains("\u001b[1;32m✓\u001b[0m", detailedConsole.Output);
         Assert.Contains("Trusted by OS trust store", detailedConsole.Output);
+        Assert.Contains("Stores:", detailedConsole.Output);
         Assert.Contains("\u001b[1;91m✗\u001b[0m", detailedConsole.Output);
         Assert.Contains("Not trusted", detailedConsole.Output);
 
@@ -644,6 +647,7 @@ public sealed class CertificateGraphTests : IDisposable
         Assert.Contains("\u001b[1;91m✗\u001b[0m", compactConsole.Output);
         Assert.Contains("trusted", compactConsole.Output);
         Assert.Contains("untrusted", compactConsole.Output);
+        Assert.Contains("Stores:", compactConsole.Output);
     }
 
     [Fact]
@@ -694,6 +698,9 @@ public sealed class CertificateGraphTests : IDisposable
         Assert.Contains("╭─INTERMEDIATE CA", output);
         Assert.Contains("╭─LEAF", output);
         Assert.Contains("Key         :", output);
+        Assert.Contains("SHA-256     :", output);
+        foreach (X509Certificate2 certificate in new[] { root, sub, leaf })
+            Assert.Contains(certificate.GetCertHashString(HashAlgorithmName.SHA256), output);
         Assert.Contains("Validity    :", output);
         Assert.Contains("Signature   :", output);
         Assert.Contains("Constraints :", output);
@@ -710,6 +717,33 @@ public sealed class CertificateGraphTests : IDisposable
         Assert.Contains("End-entity (CA=false; cannot sign other certificates)", output);
         Assert.Contains("serverAuth (TLS server authentication)", output);
         Assert.Contains("DNS: api.example.test, www.example.test | IP: 127.0.0.1", output);
+
+        using var outlineConsole = CreateConsole();
+        List<string> outlinedSubjects = [];
+        outlineConsole.Write(CertificateGraphRenderer.CreateChainOutline(leaf, certificate =>
+        {
+            outlinedSubjects.Add(certificate.Subject);
+            return new CertificateTrustResult(false, "untrusted root");
+        }, unicode: true, extraCertificates: [root, sub]));
+        Assert.Equal([root.Subject, sub.Subject, leaf.Subject], outlinedSubjects);
+        foreach (X509Certificate2 certificate in new[] { root, sub, leaf })
+        {
+            Assert.Contains($"CN: {Utils.ExtractCn(certificate.SubjectName)}", outlineConsole.Output);
+            Assert.Contains(certificate.GetCertHashString(HashAlgorithmName.SHA256), outlineConsole.Output);
+        }
+        Assert.Contains("Key: ECDSA", outlineConsole.Output);
+        Assert.Contains("Trust:", outlineConsole.Output);
+        Assert.Contains("Not trusted", outlineConsole.Output);
+        Assert.Contains("KU: keyCertSign", outlineConsole.Output);
+        Assert.Contains("EKU: serverAuth", outlineConsole.Output);
+        Assert.Contains("EKU: Not present or empty", outlineConsole.Output);
+
+        using var partialConsole = CreateConsole();
+        partialConsole.Write(CertificateGraphRenderer.CreateChainOutline(leaf,
+            _ => new CertificateTrustResult(false, "incomplete chain"),
+            unicode: true, extraCertificates: [sub]));
+        Assert.Contains("Unresolved issuer: CN=Detailed Root CA", partialConsole.Output);
+        Assert.Contains(leaf.GetCertHashString(HashAlgorithmName.SHA256), partialConsole.Output);
     }
 
     [Fact]
