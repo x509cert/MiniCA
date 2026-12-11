@@ -31,6 +31,7 @@ dotnet run -- -Root -Subject "CN=Test Root CA"
 | `-Leaf`    | create an end-entity certificate          | yes             |
 | `-Dump`    | print a `.cer` / `.pfx`                   | no              |
 | `-Tree`    | visualize certificate relationships in a folder (`-Graph` alias, optional `-Recursive`, `-Password`) | no |
+| `-Sign`    | Authenticode-sign a file, including `.ps1` (Windows only; requires `-Certificate`) | no |
 
 Run `minica -Help` for the full option list.
 
@@ -62,6 +63,8 @@ Certificate testing toolbox. For testing and educational purposes only. DO NOT u
   Inspect a certificate
   Visualize certificate relationships
   Start an HTTPS test server
+  Clean up certificates and keys
+  Sign a file with Authenticode
   Exit
 ```
 
@@ -79,6 +82,12 @@ and confirmed.
 File pickers show each file's creation timestamp in UTC, including encrypted
 signing PFX files. This is the filesystem creation date, not the certificate's
 `NotBefore` validity date.
+Certificate entries also list their EKUs (for example, `serverAuth, clientAuth`
+or `codeSigning`), or `not present` when the extension is absent. Encrypted PFX
+entries use the sibling `.cer` when available and explicitly label that source;
+this is a preview, not verification that the sibling matches the PFX.
+Unreadable metadata is marked `EKU: unavailable` with the reason, without
+prompting for passphrases or preventing file selection.
 
 The subject prompt starts with an editable `CN=` prefix: type the common name
 after it, or edit the input to supply a full distinguished name.
@@ -162,6 +171,57 @@ clickable terminal links and CertToolbox offers to open the inspected
 certificate in the native Windows Certificate Viewer.
 The normal inspector and both detailed and compact relationship trees show each
 certificate's full SHA-256 fingerprint.
+
+### Authenticode signing
+
+On Windows, choose **Sign a file with Authenticode** in the toolbox, or use:
+
+```powershell
+minica -Sign -In .\script.ps1 -Certificate .\Certs\Publisher.leaf.rsa3072.pfx
+# A positional input is also accepted:
+minica -Sign .\application.exe -Certificate .\Certs\Publisher.leaf.rsa3072.pfx
+# Override timestamp server or disable timestamping:
+minica -Sign -In .\script.ps1 -Certificate .\Certs\Publisher.leaf.rsa3072.pfx -Timestamp https://timestamp.sectigo.com
+minica -Sign -In .\script.ps1 -Certificate .\Certs\Publisher.leaf.rsa3072.pfx -Timestamp none
+```
+
+The interactive signing picker lists supported files in the current folder.
+Select a file, browse a **[Folder]** entry, choose **Up one folder**, or use
+**Enter a path...** with either a file or a folder path. Empty folders are
+identified explicitly; folder browsing does not change the process's working directory.
+
+The PFX passphrase is prompted once and masked; `-Password` is available for
+scripted use. The certificate must be a currently valid **RSA or ML-DSA leaf**
+with a private key and an explicit **Code Signing** EKU. If key usage is present,
+it must allow `digitalSignature`. Create one using the **Code signing** leaf
+preset with RSA or ML-DSA, or the CLI:
+
+```powershell
+minica -Leaf -Issuer .\Certs\Root.root.rsa3072.pfx -Subject "CN=Publisher" -KeyType RSA -Eku codeSigning -KeyUsage digitalSignature -Out .\Certs\Publisher.leaf.rsa3072.pfx
+```
+
+Signing uses SHA-256 for the file digest and replaces existing signatures in the selected file.
+By default, MiniCA requests a timestamp from `http://timestamp.digicert.com`.
+Use `-Timestamp <url>` to override, or `-Timestamp none` to disable timestamping.
+Supported formats depend on registered Windows Authenticode SIP providers;
+these normally include PowerShell scripts (`.ps1`, `.psm1`, `.psd1`), PE files
+(`.exe`, `.dll`), and Windows Installer packages (`.msi`). Arbitrary file formats
+cannot be signed without a suitable provider. ECDSA signing certificates are not
+supported by this option.
+
+The file is signed on a temporary copy in the same directory and replaced only
+after signing succeeds; signing failures leave the original unchanged. The PFX
+chain is available to the signer, and chain certificates other than the root
+are embedded when Windows can build the chain. No certificates are installed
+in Windows stores, and trust is not changed.
+A signature is not proof of trust: verification still requires a trusted,
+valid code-signing chain. Without a trusted timestamp, the signature cannot
+establish that signing occurred during the certificate's validity period.
+Inspect the result without executing a script:
+
+```powershell
+Get-AuthenticodeSignature -LiteralPath .\script.ps1 | Format-List
+```
 
 ### HTTPS test server
 

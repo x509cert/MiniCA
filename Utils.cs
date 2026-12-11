@@ -203,6 +203,7 @@ internal static class Utils
               minica -Leaf   -Issuer <ca.pfx> [options]
               minica -Dump   <file | -In <file>>
               minica -Tree   [folder | -Dir <folder>] [-Recursive] [-Detailed] [-Password <pw>]
+              minica -Sign   <file | -In <file>> -Certificate <signer.pfx> [-Password <pw>] [-Timestamp <url|none>]
               minica -Interactive                    guided CertToolbox interface
 
             KEY OPTIONS
@@ -234,6 +235,15 @@ internal static class Utils
                                                      key: rsa<bits>, ecdsa<curve-bits>, or mldsa<44|65|87>; explicit paths are unchanged
               -Password        <pw>                   prompted (with confirm) if omitted
 
+            AUTHENTICODE (Windows only)
+              -Certificate     <signer.pfx>           RSA or ML-DSA leaf certificate with Code Signing EKU and private key
+              -In              <file>                 file to sign in place, including .ps1, .exe, .dll, .msi
+              -Password        <pw>                   signing PFX passphrase; prompted once if omitted
+              -Timestamp       <url|none>             timestamp server URL (default: http://timestamp.digicert.com)
+                                                     use 'none' to disable timestamping
+                                                     SHA-256; replaces existing signatures
+                                                     file format needs a registered Windows SIP provider
+
             EXAMPLES
               minica -Root -Subject "CN=PQ Root CA" -KeyType ML-DSA
               minica -Subord -Issuer Certs\PQRootCA.root.mldsa87.pfx -Subject "CN=PQ Issuing CA" -KeyType ECC
@@ -241,6 +251,7 @@ internal static class Utils
                      -Cdp http://crl.test.local/sub.crl
               minica -Dump Certs\test.local.leaf.ecdsa384.pfx
               minica -Tree Certs                     visualize certificate relationships in a folder
+              minica -Sign -In script.ps1 -Certificate Certs\Publisher.leaf.rsa3072.pfx
 
             ML-DSA EXAMPLES (post-quantum, FIPS 204)
               # Self-signed root CA at each security level (44 / 65 / 87)

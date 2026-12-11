@@ -19,7 +19,7 @@ public sealed class CertToolboxTests : IDisposable
     {
         using var console = Console();
         console.Profile.Width = 80;
-        Select(console, 8);
+        Select(console, 9);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
 
@@ -92,7 +92,7 @@ public sealed class CertToolboxTests : IDisposable
             Enter(console, "0");
             Enter(console, "");
         }
-        Select(console, 8);
+        Select(console, 9);
 
         int trustChecks = 0;
         var toolbox = new CertToolbox(console, evaluateTrust: certificate =>
@@ -171,7 +171,7 @@ public sealed class CertToolboxTests : IDisposable
         PickExternalFile(console, path);
         console.Input.PushKey(ConsoleKey.Escape);
         console.Input.PushKey(ConsoleKey.Escape);
-        Select(console, 8);
+        Select(console, 9);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         Assert.Equal(2, console.Output.Split("Choose a leaf server authentication PFX").Length - 1);
@@ -280,7 +280,7 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, Passphrase);
         Enter(console, Passphrase);
         DeclineStoreImport(console);
-        Select(console, 8);
+        Select(console, 9);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         using X509Certificate2 cert = Program.LoadIssuer(path, Passphrase);
@@ -347,7 +347,7 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, Passphrase);
         Enter(console, Passphrase);
         DeclineStoreImport(console);
-        Select(console, 8);
+        Select(console, 9);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         using X509Certificate2 certificate = Program.LoadIssuer(path, Passphrase);
@@ -401,7 +401,7 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, Passphrase);
         Enter(console, Passphrase);
         DeclineStoreImport(console, count: 3);
-        Select(console, 8);
+        Select(console, 9);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         string rootName = $"CertToolboxTestRootCA.root.{(mlDsa ? useUniformLevel ? "mldsa44" : "mldsa87" : "ecdsa384")}.pfx";
@@ -491,7 +491,7 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, Passphrase);
         Enter(console, Passphrase);
         DeclineStoreImport(console, count: 3);
-        Select(console, 8);
+        Select(console, 9);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         Assert.Contains("Issuer EKU restrictions do not permit", console.Output);
@@ -557,7 +557,7 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, Passphrase);
         Enter(console, Passphrase);
         DeclineStoreImport(console);
-        Select(console, 8);
+        Select(console, 9);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         using X509Certificate2 sub = Program.LoadIssuer(subPath, Passphrase);
@@ -668,7 +668,7 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, Passphrase);
         Enter(console, Passphrase);
         DeclineStoreImport(console);
-        Select(console, 8);
+        Select(console, 9);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         using X509Certificate2 intermediate = Program.LoadIssuer(path, Passphrase);
@@ -779,7 +779,7 @@ public sealed class CertToolboxTests : IDisposable
         Select(console, 1);
         PickExternalFile(console, rootPath);
         Enter(console, wrongPassword ? "incorrect" : Passphrase);
-        Select(console, 8);
+        Select(console, 9);
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         Assert.Contains(wrongPassword ? "could not open issuer PFX" : "permits leaf certificates only", console.Output);
         Assert.Equal(2, Directory.GetFiles(_directory).Length);
@@ -828,7 +828,7 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, path);
         Enter(console, "y");
         Enter(console, "n");
-        Select(console, 8);
+        Select(console, 9);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         Assert.Equal("existing private key", File.ReadAllText(path));
@@ -843,7 +843,7 @@ public sealed class CertToolboxTests : IDisposable
         Select(console, 0);
         for (int i = 0; i < 3; i++) console.Input.PushKey(ConsoleKey.Backspace);
         Enter(console, "/back");
-        Select(console, 8);
+        Select(console, 9);
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         Assert.Contains("Cancelled", console.Output);
         Assert.Empty(Directory.GetFiles(_directory));
@@ -932,7 +932,7 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, path);
         if (pfx) Enter(console, Passphrase);
         if (OperatingSystem.IsWindows()) Enter(console, "n");
-        Select(console, 8);
+        Select(console, 9);
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         Assert.Contains("Certificate inspector", console.Output);
         if (pfx) Assert.Contains("PFX passphrase", console.Output);
@@ -1167,11 +1167,187 @@ public sealed class CertToolboxTests : IDisposable
             Assert.Equal(path, Path.GetFullPath(selected));
             Assert.True(File.Exists(selected));
             Assert.Contains($"{filename} (file created {created:u})", console.Output);
+            Assert.Contains("EKU: unavailable", console.Output);
             Assert.DoesNotContain("Issuer passphrase", console.Output);
         }
         finally
         {
             File.Delete(path);
+        }
+    }
+
+    [Theory]
+    [InlineData("encrypted-pfx", "serverAuth,clientAuth", "serverAuth, clientAuth; from sibling .cer")]
+    [InlineData("encrypted-p12", "codeSigning", "codeSigning; from sibling .cer")]
+    [InlineData("unprotected-pfx", "codeSigning", "codeSigning")]
+    [InlineData("public-certificate", "serverAuth,clientAuth,codeSigning,emailProtection", "serverAuth, clientAuth, codeSigning, emailProtection")]
+    [InlineData("public-certificate", "1.2.3.4.5", "1.2.3.4.5")]
+    [InlineData("public-certificate", "", "not present")]
+    public void FilePickerLabelsShowAllEkusWithoutPrompting(string kind, string eku, string expected)
+    {
+        using X509Certificate2 certificate = Program.CreateCertificate(Options("CN=Picker EKU Test") with { Eku = eku });
+        string path = Path.Combine(_directory, kind == "encrypted-p12" ? "picker.p12" : "picker.pfx");
+        CertificateFiles files = Program.ExportCertificate(certificate, path, Passphrase);
+        if (kind == "public-certificate")
+            path = files.CerPath;
+        if (kind == "unprotected-pfx")
+        {
+            File.WriteAllBytes(path, certificate.Export(X509ContentType.Pkcs12, ""));
+            using X509Certificate2 different = Program.CreateCertificate(
+                Options("CN=Unrelated Sibling") with { Eku = "serverAuth" });
+            File.WriteAllBytes(files.CerPath, different.RawData);
+        }
+
+        string label = CertToolbox.FileChoiceLabel(path);
+
+        Assert.EndsWith($"(EKU: {expected})", label);
+        Assert.Contains($"{path} (file created {File.GetCreationTimeUtc(path):u})", label);
+        Assert.DoesNotContain(Passphrase, label);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EncryptedPickerEntriesReportMissingOrUnreadableSiblingEkus(bool corruptSibling)
+    {
+        using X509Certificate2 certificate = Program.CreateCertificate(Options("CN=Picker Unavailable Test"));
+        CertificateFiles files = Program.ExportCertificate(certificate, Path.Combine(_directory, "picker.pfx"), Passphrase);
+        if (corruptSibling)
+            File.WriteAllText(files.CerPath, "not a certificate");
+        else
+            File.Delete(files.CerPath);
+
+        string label = CertToolbox.FileChoiceLabel(files.PfxPath);
+
+        Assert.Contains("EKU: unavailable", label);
+        Assert.Contains("could not open PFX", label);
+        if (corruptSibling) Assert.Contains("sibling .cer:", label);
+    }
+
+    [Fact]
+    public void NonCertificatePickerEntriesKeepTheirExistingLabels()
+    {
+        string path = Path.Combine(_directory, "script.ps1");
+        File.WriteAllText(path, "Write-Output 'Hello'");
+
+        Assert.Equal($"{path} (file created {File.GetCreationTimeUtc(path):u})", CertToolbox.FileChoiceLabel(path));
+    }
+
+    [Fact]
+    public void SigningPickerListsSupportedFilesAndReturnsTheSelectedFile()
+    {
+        string script = Path.Combine(_directory, "a-[red].PS1");
+        string library = Path.Combine(_directory, "b.dll");
+        File.WriteAllText(script, "Write-Output 'Hello'");
+        File.WriteAllText(library, "test library");
+        File.WriteAllText(Path.Combine(_directory, "ignored.txt"), "not signable");
+        File.WriteAllText(Path.Combine(_directory, "ignored.pfx"), "not an input to sign");
+        string nested = Directory.CreateDirectory(Path.Combine(_directory, "nested")).FullName;
+        File.WriteAllText(Path.Combine(nested, "nested.exe"), "not in the selected folder");
+        using var console = Console();
+        Select(console, 1);
+
+        string selected = new CertToolbox(console).PickSigningFile(_directory);
+
+        Assert.Equal(library, selected);
+        Assert.Equal(new[] { script, library }, CertToolbox.SigningFileChoices(_directory));
+        Assert.Contains("a-[red].PS1", console.Output);
+        Assert.Contains("b.dll", console.Output);
+        Assert.Contains("[Folder] nested", console.Output);
+        Assert.DoesNotContain("ignored.txt", console.Output);
+        Assert.DoesNotContain("ignored.pfx", console.Output);
+        Assert.DoesNotContain("nested.exe", console.Output);
+    }
+
+    [Fact]
+    public void SigningPickerCanBrowseIntoASubfolderAndBackToItsParent()
+    {
+        string script = Path.Combine(_directory, "parent.ps1");
+        File.WriteAllText(script, "Write-Output 'Hello'");
+        string child = Directory.CreateDirectory(Path.Combine(_directory, "child")).FullName;
+        File.WriteAllText(Path.Combine(child, "child.ps1"), "Write-Output 'Child'");
+        using var console = Console();
+        Select(console, 1); // Child folder after the parent script.
+        Select(console, 1); // Up one folder after the child script.
+        Select(console, 0);
+
+        Assert.Equal(script, new CertToolbox(console).PickSigningFile(_directory));
+
+        Assert.Contains("child.ps1", console.Output);
+        Assert.Contains($"Folder: {child}", console.Output);
+    }
+
+    [Fact]
+    public void EmptySigningFolderAllowsEnteringAnotherFolderAndPickingAFile()
+    {
+        string empty = Directory.CreateDirectory(Path.Combine(_directory, "empty")).FullName;
+        string target = Directory.CreateDirectory(Path.Combine(_directory, "target")).FullName;
+        string script = Path.Combine(target, "selected.ps1");
+        File.WriteAllText(script, "Write-Output 'Hello'");
+        using var console = Console();
+        Select(console, 1); // Manual entry after Up one folder.
+        Enter(console, Path.Combine(_directory, "does-not-exist"));
+        Enter(console, target);
+        Select(console, 0);
+
+        Assert.Equal(script, new CertToolbox(console).PickSigningFile(empty));
+
+        Assert.Contains("No supported signing files in this folder", console.Output);
+        Assert.Contains("File or folder not found.", console.Output);
+        Assert.Contains("selected.ps1", console.Output);
+    }
+
+    [Fact]
+    public void SigningPickerManualEntryEscapeReturnsToTheListAndEscapeCancels()
+    {
+        using var console = Console();
+        Select(console, 1); // Manual entry after Up one folder.
+        console.Input.PushKey(ConsoleKey.Escape);
+        console.Input.PushKey(ConsoleKey.Escape);
+
+        Assert.Throws<OperationCanceledException>(() => new CertToolbox(console).PickSigningFile(_directory));
+
+        Assert.Equal(2, console.Output.Split($"Folder: {_directory}", StringSplitOptions.None).Length - 1);
+        Assert.Empty(Directory.GetFiles(_directory));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FilePickerColorsOnlyTheCodeSigningEkuAndPreservesLiteralFilenames(bool encrypted)
+    {
+        string filename = "minica-codeSigning-[red]-" + Guid.NewGuid().ToString("N") + ".pfx";
+        string path = Path.Combine(Environment.CurrentDirectory, filename);
+        string publicPath = Path.ChangeExtension(path, ".cer");
+        using X509Certificate2 certificate = Program.CreateCertificate(
+            Options("CN=Green Picker Test") with { Eku = "serverAuth,codeSigning,clientAuth" });
+        Program.ExportCertificate(certificate, path, Passphrase);
+        try
+        {
+            if (!encrypted) File.WriteAllBytes(path, certificate.Export(X509ContentType.Pkcs12, ""));
+            string label = CertToolbox.FileChoiceLabel(path, markup: true);
+            Assert.Contains("(EKU: serverAuth, [green]codeSigning[/], clientAuth", label);
+            Assert.Contains("minica-codeSigning-[[red]]-", label);
+            Assert.Equal(CertToolbox.FileChoiceLabel(path), Spectre.Console.Markup.Remove(label));
+            using var console = Console();
+            console.EmitAnsiSequences = true;
+            console.Profile.Capabilities.ColorSystem = Spectre.Console.ColorSystem.Standard;
+            // Moving to manual entry also renders the file without the selected-row highlight.
+            Select(console, 1);
+            Enter(console, path);
+
+            string selected = new CertToolbox(console).PickFile("Choose a signing PFX", filename);
+
+            Assert.Equal(path, Path.GetFullPath(selected));
+            Assert.Contains("\u001b[32mcodeSigning\u001b[0m", console.Output);
+            Assert.Contains(filename, System.Text.RegularExpressions.Regex.Replace(
+                console.Output, @"\x1b\[[0-?]*[ -/]*[@-~]", ""));
+            Assert.DoesNotContain("[green]", console.Output);
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(publicPath);
         }
     }
 
@@ -1516,7 +1692,7 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, Passphrase);
         Enter(console, Passphrase);
         DeclineStoreImport(console, count: 3);
-        Select(console, 8);
+        Select(console, 9);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         string rootPath = Path.Combine(_directory, "Contoso,Inc.RootCA.root.ecdsa384.pfx");
@@ -1611,7 +1787,7 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, Passphrase);
         Enter(console, Passphrase);
         DeclineStoreImport(console);
-        Select(console, 8);
+        Select(console, 9);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         using X509Certificate2 leaf = Program.LoadIssuer(leafPath, Passphrase);
@@ -1643,7 +1819,7 @@ public sealed class CertToolboxTests : IDisposable
         Enter(console, Passphrase);
         Enter(console, Passphrase);
         DeclineStoreImport(console);
-        Select(console, 8); // Exit
+        Select(console, 9); // Exit
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         Assert.Contains("Publisher subject distinguished name", console.Output);
@@ -1680,7 +1856,7 @@ public sealed class CertToolboxTests : IDisposable
         PickExternalFile(console, rootPath);
         Enter(console, Passphrase);
         Select(console, 3); // Code signing preset (rejected immediately by issuer policy)
-        Select(console, 8); // Exit
+        Select(console, 9); // Exit
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
         Assert.Contains("Issuer EKU restrictions do not permit", console.Output);
@@ -1820,7 +1996,7 @@ public sealed class CertToolboxTests : IDisposable
         Select(console, listedFiles);
         Enter(console, cerPath);
         Enter(console, "y"); // Open in Windows Certificate Viewer
-        Select(console, 8); // Exit
+        Select(console, 9); // Exit
 
         string? openedSubject = null;
         string? openedTitle = null;

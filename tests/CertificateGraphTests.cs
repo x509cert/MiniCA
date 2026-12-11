@@ -462,7 +462,7 @@ public sealed class CertificateGraphTests : IDisposable
         console.Input.PushTextWithEnter("n"); // recursive
         console.Input.PushTextWithEnter("n"); // detailed
         if (OperatingSystem.IsWindows()) console.Input.PushTextWithEnter("n"); // decline Windows Certificate Viewer
-        for (int i = 0; i < 8; i++) console.Input.PushKey(ConsoleKey.DownArrow);
+        for (int i = 0; i < 9; i++) console.Input.PushKey(ConsoleKey.DownArrow);
         console.Input.PushKey(ConsoleKey.Enter);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());
@@ -510,7 +510,7 @@ public sealed class CertificateGraphTests : IDisposable
         console.Input.PushTextWithEnter("y"); // enter additional passphrase for the second PFX
         console.Input.PushTextWithEnter(secondPassphrase);
         if (OperatingSystem.IsWindows()) console.Input.PushTextWithEnter("n"); // decline Windows Certificate Viewer
-        for (int i = 0; i < 8; i++) console.Input.PushKey(ConsoleKey.DownArrow);
+        for (int i = 0; i < 9; i++) console.Input.PushKey(ConsoleKey.DownArrow);
         console.Input.PushKey(ConsoleKey.Enter);
 
         Assert.Equal(0, new CertToolbox(console).RunLoop());

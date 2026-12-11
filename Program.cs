@@ -5,6 +5,7 @@
 //   -Subord  create a Subordinate (issuing) CA certificate, signed by -Issuer
 //   -Leaf    create an end-entity (leaf) certificate, signed by -Issuer
 //   -Dump    print the contents of a certificate or PFX
+//   -Sign    Authenticode-sign a file using an RSA or ML-DSA code-signing PFX (Windows)
 //
 // Key types: RSA, ECC (ECDSA), ML-DSA (FIPS 204).
 // Private keys are written to a passphrase-protected PKCS#12 (.pfx) file.
@@ -52,6 +53,9 @@ internal static class Program
                 case "Tree":
                     a.EnsureMaxPositional(1);
                     return DoTree(a);
+                case "Sign":
+                    a.EnsureMaxPositional(1);
+                    return DoSign(a);
                 case "Root":
                     a.EnsureMaxPositional(0);
                     return DoCreate(a, CertRole.Root);
@@ -62,7 +66,7 @@ internal static class Program
                     a.EnsureMaxPositional(0);
                     return DoCreate(a, CertRole.Leaf);
                 default:
-                    Console.Error.WriteLine("No mode specified. Use -Root, -Subord, -Leaf, -Dump, or -Tree (-Help for details).");
+                    Console.Error.WriteLine("No mode specified. Use -Root, -Subord, -Leaf, -Dump, -Tree, or -Sign (-Help for details).");
                     return 1;
             }
         }
@@ -86,6 +90,7 @@ internal static class Program
         if (a.Flag("Interactive")) modes.Add("Interactive");
         if (a.Flag("Dump")) modes.Add("Dump");
         if (a.Flag("Tree", "Graph")) modes.Add("Tree");
+        if (a.Flag("Sign")) modes.Add("Sign");
         if (a.Flag("Root")) modes.Add("Root");
         if (a.Flag("Subord", "Subordinate")) modes.Add("Subord");
         if (a.Flag("Leaf", "End")) modes.Add("Leaf");
@@ -191,6 +196,26 @@ internal static class Program
         string? password = a.Get("Password", "Pass");
         using CertificateGraph graph = CertificateGraph.LoadFolder(folder, recursive, password);
         CertificateGraphRenderer.Render(AnsiConsole.Console, graph, detailed);
+        return 0;
+    }
+
+    private static int DoSign(ArgMap a)
+    {
+        string path = a.Get("In", "File", "Path") ?? (a.Positional is [var first, ..] ? first : null)
+            ?? throw new CaToolException("specify a file to sign, e.g. -In script.ps1.");
+        string certificatePath = a.Get("Certificate", "Cert")
+            ?? throw new CaToolException("specify a code-signing PFX (RSA or ML-DSA) with -Certificate.");
+        if (!OperatingSystem.IsWindows())
+            throw new CaToolException("Authenticode signing requires Windows.");
+        string? timestampUrl = AuthenticodeSigner.ResolveTimestampUrl(
+            a.Get("TimestampServer", "TimestampUrl", "Timestamp"), defaultToDigiCert: true);
+        string password = a.Get("Password", "Pass")
+            ?? Utils.PromptOnce($"Passphrase for signing PFX '{Path.GetFileName(certificatePath)}' (blank if none): ", allowEmpty: true);
+        AuthenticodeSigningResult result = AuthenticodeSigner.Sign(path, certificatePath, password, timestampUrl);
+        Console.WriteLine($"Authenticode signed: {result.Path}");
+        Console.WriteLine($"  signer  : {result.Subject}");
+        Console.WriteLine($"  sha256  : {result.CertificateSha256} (certificate)");
+        Console.WriteLine($"  digest  : SHA-256; timestamp: {(timestampUrl ?? "disabled")}");
         return 0;
     }
 

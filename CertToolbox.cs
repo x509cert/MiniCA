@@ -120,7 +120,8 @@ internal sealed class CertToolbox(IAnsiConsole console,
             string? action = ChooseOrBack("What would you like to make?", [
                 "Create a root CA", "Create an issuing CA", "Create a leaf certificate",
                 "Build a complete test chain", "Inspect a certificate",
-                "Visualize certificate relationships", "Start an HTTPS test server", "Clean up certificates and keys", "Exit",
+                "Visualize certificate relationships", "Start an HTTPS test server", "Clean up certificates and keys",
+                "Sign a file with Authenticode", "Exit",
             ]);
             try
             {
@@ -134,6 +135,7 @@ internal sealed class CertToolbox(IAnsiConsole console,
                     case "Visualize certificate relationships": VisualizeRelationships(); break;
                     case "Start an HTTPS test server": StartHttpsServerAsync().GetAwaiter().GetResult(); break;
                     case "Clean up certificates and keys": CleanupCertificates(); break;
+                    case "Sign a file with Authenticode": SignFile(); break;
                     default:
                         _console.MarkupLine("[cyan]MiniCA closed.[/]");
                         return 0;
@@ -720,6 +722,41 @@ internal sealed class CertToolbox(IAnsiConsole console,
             catch (OperationCanceledException ex) when (ex is not AbortOperationException)
             {
                 // Esc or /back at PFX passphrase returns to the file picker.
+            }
+        }
+    }
+
+    internal void SignFile()
+    {
+        if (!OperatingSystem.IsWindows())
+            throw new CaToolException("Authenticode signing requires Windows.");
+        _console.MarkupLine("[white]Sign a supported file, including .ps1, .exe, .dll, or .msi, with a code-signing PFX (RSA or ML-DSA).[/]");
+        while (true)
+        {
+            string? certificatePath = PickFileOrBack("Choose a code-signing PFX (RSA or ML-DSA)", "*.pfx", "*.p12");
+            if (certificatePath is null) throw new OperationCanceledException();
+            try
+            {
+                string password = Password(confirm: false, label: "Signing PFX passphrase (blank if none)", allowEmpty: true);
+                string path = PickSigningFile();
+                string timestampInput = Ask("Timestamp server URL (default or 'none' to disable)",
+                    AuthenticodeSigner.DefaultTimestampUrl, ValidateTimestampServer);
+                string? timestampUrl = AuthenticodeSigner.ResolveTimestampUrl(timestampInput, defaultToDigiCert: true);
+                var details = Details();
+                Row(details, "File", Path.GetFullPath(path));
+                Row(details, "Signing PFX", Path.GetFullPath(certificatePath));
+                Row(details, "Signature", "SHA-256 digest; existing signatures are replaced.");
+                Row(details, "Timestamp", timestampUrl ?? "Disabled");
+                _console.Write(new Panel(details).Header("[bold cyan]Review Authenticode signing[/]").Border(BoxBorder.Rounded));
+                if (!Confirm("Sign this file in place?", defaultValue: false)) return;
+                AuthenticodeSigningResult result = AuthenticodeSigner.Sign(path, certificatePath, password, timestampUrl);
+                _console.Write(new Panel(new Text($"File: {result.Path}\nSigner: {result.Subject}\nCertificate SHA-256: {result.CertificateSha256}"))
+                    .Header("[bold green]Authenticode signed[/]").Border(BoxBorder.Rounded));
+                return;
+            }
+            catch (OperationCanceledException ex) when (ex is not AbortOperationException)
+            {
+                // Esc or /back returns to signing certificate selection.
             }
         }
     }
@@ -1372,15 +1409,72 @@ internal sealed class CertToolbox(IAnsiConsole console,
     internal string PickFile(string title, params string[] patterns) =>
         PickFileOrBack(title, patterns) ?? throw new OperationCanceledException();
 
+    internal string PickSigningFile(string? initialFolder = null)
+    {
+        string folder = Path.GetFullPath(initialFolder ?? Environment.CurrentDirectory);
+        while (true)
+        {
+            string[] files = SigningFileChoices(folder);
+            string[] directories = [.. Directory.EnumerateDirectories(folder)
+                .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)];
+            string? parent = Directory.GetParent(folder)?.FullName;
+            string[] choices = [.. files, .. directories, .. (parent is null ? Array.Empty<string>() : ["Up one folder"]),
+                "Enter a path...", Back];
+            var labels = files.ToDictionary(path => path, path => FileChoiceLabel(path), StringComparer.Ordinal);
+            foreach (string directory in directories)
+                labels.Add(directory, $"[Folder] {Path.GetFileName(directory)}");
+            _console.MarkupLine($"[grey]Folder: {Markup.Escape(folder)}[/]");
+            if (files.Length == 0)
+                _console.MarkupLine("[grey]No supported signing files in this folder. Choose a folder or enter a file/folder path.[/]");
+            string? chosen = ChooseOrBack("Choose a file to sign", choices,
+                value => labels.TryGetValue(value, out string? label) ? label : value);
+            if (chosen is null) throw new OperationCanceledException();
+            if (chosen == "Up one folder" && parent is not null)
+            {
+                folder = parent;
+                continue;
+            }
+            if (directories.Contains(chosen, StringComparer.Ordinal))
+            {
+                folder = chosen;
+                continue;
+            }
+            if (chosen != "Enter a path...") return chosen;
+            try
+            {
+                string path = Ask("File or folder path", validate: value =>
+                    File.Exists(value) || Directory.Exists(value)
+                        ? ValidationResult.Success()
+                        : ValidationResult.Error("File or folder not found."));
+                if (Directory.Exists(path))
+                    folder = Path.GetFullPath(path);
+                else
+                    return Path.GetFullPath(path);
+            }
+            catch (OperationCanceledException ex) when (ex is not AbortOperationException)
+            {
+                // Esc or /back at manual entry returns to the current folder's list.
+            }
+        }
+    }
+
+    internal static string[] SigningFileChoices(string folder)
+    {
+        string[] extensions = [".ps1", ".psm1", ".psd1", ".exe", ".dll", ".msi", ".msix", ".cat"];
+        return [.. Directory.EnumerateFiles(folder)
+            .Where(path => extensions.Contains(Path.GetExtension(path), StringComparer.OrdinalIgnoreCase))
+            .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)];
+    }
+
     private string? PickFileOrBack(string title, params string[] patterns)
     {
         string[] files = CertificateFileChoices(patterns);
-        var labels = files.ToDictionary(path => path,
-            path => $"{path} (file created {File.GetCreationTimeUtc(path):u})", StringComparer.Ordinal);
+        var labels = files.ToDictionary(path => path, path => FileChoiceLabel(path, markup: true), StringComparer.Ordinal);
         string[] choices = [.. files, "Enter a path...", Back];
         while (true)
         {
-            string? chosen = ChooseOrBack(title, choices, value => labels.TryGetValue(value, out string? label) ? label : value);
+            string? chosen = ChooseOrBack(title, choices,
+                value => labels.TryGetValue(value, out string? label) ? label : Markup.Escape(value), labelsAreMarkup: true);
             if (chosen is null) return null;
             if (chosen != "Enter a path...") return chosen;
             try
@@ -1401,10 +1495,70 @@ internal sealed class CertToolbox(IAnsiConsole console,
             .Distinct().OrderBy(p => p, StringComparer.OrdinalIgnoreCase)];
     }
 
-    private string? ChooseOrBack(string title, IEnumerable<string> choices, Func<string, string>? label = null)
+    internal static string FileChoiceLabel(string path, bool markup = false)
+    {
+        string label = $"{path} (file created {File.GetCreationTimeUtc(path):u})";
+        if (markup) label = Markup.Escape(label);
+        string extension = Path.GetExtension(path).ToLowerInvariant();
+        if (extension is not (".pfx" or ".p12" or ".cer" or ".crt" or ".pem" or ".der"))
+            return label;
+
+        string eku;
+        try
+        {
+            using X509Certificate2 certificate = CertificateEngine.LoadProbedCertificate(
+                CertificateEngine.ProbeCertificateFile(path), static () => "");
+            eku = FileChoiceEku(certificate, markup);
+        }
+        catch (Exception ex) when (ex is CaToolException or CryptographicException or
+            IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            string sibling = Path.ChangeExtension(path, ".cer");
+            if (extension is ".pfx" or ".p12" && File.Exists(sibling))
+            {
+                try
+                {
+                    using X509Certificate2 certificate = CertificateEngine.LoadProbedCertificate(
+                        CertificateEngine.ProbeCertificateFile(sibling), static () => "");
+                    eku = $"{FileChoiceEku(certificate, markup)}; from sibling .cer";
+                }
+                catch (Exception siblingError) when (siblingError is CaToolException or CryptographicException or
+                    IOException or UnauthorizedAccessException or ArgumentException)
+                {
+                    eku = $"unavailable ({ex.Message}; sibling .cer: {siblingError.Message})";
+                    if (markup) eku = Markup.Escape(eku);
+                }
+            }
+            else
+            {
+                eku = $"unavailable ({ex.Message})";
+                if (markup) eku = Markup.Escape(eku);
+            }
+        }
+        return $"{label} (EKU: {eku})";
+    }
+
+    private static string FileChoiceEku(X509Certificate2 certificate, bool markup)
+    {
+        string[] names = [.. certificate.Extensions.OfType<X509EnhancedKeyUsageExtension>()
+            .SelectMany(extension => extension.EnhancedKeyUsages.Cast<Oid>())
+            .Select(oid =>
+            {
+                string name = CertificateUsage.EkuChoices.FirstOrDefault(choice => choice.Oid == oid.Value)?.Name
+                    ?? oid.Value ?? oid.FriendlyName ?? "unknown";
+                return !markup ? name : oid.Value == CertificateUsage.CodeSigningOid
+                    ? $"[green]{Markup.Escape(name)}[/]" : Markup.Escape(name);
+            })];
+        return names.Length == 0 ? "not present" : string.Join(", ", names);
+    }
+
+    private string? ChooseOrBack(string title, IEnumerable<string> choices, Func<string, string>? label = null,
+        bool labelsAreMarkup = false)
     {
         string choice = _console.Prompt(new SelectionPrompt<string>().Title("[bold cyan]" + Markup.Escape(title) + "[/]")
-            .PageSize(10).UseConverter(value => Markup.Escape(label?.Invoke(value) ?? value)).AddChoices(choices)
+            .PageSize(10).UseConverter(value => labelsAreMarkup
+                ? label?.Invoke(value) ?? Markup.Escape(value)
+                : Markup.Escape(label?.Invoke(value) ?? value)).AddChoices(choices)
             .AddCancelResult(EscapeSentinel)
             .HighlightStyle(new Style(Color.Cyan1)));
         return choice is EscapeSentinel or Back ? null : choice;
@@ -1507,6 +1661,9 @@ internal sealed class CertToolbox(IAnsiConsole console,
     }
 
     internal static ValidationResult ValidateOutput(string value) => Validate(() => Program.ResolveOutputFiles(value));
+
+    private static ValidationResult ValidateTimestampServer(string value) => Validate(() =>
+        _ = AuthenticodeSigner.ResolveTimestampUrl(value, defaultToDigiCert: false));
 
     private static ValidationResult Validate(Action action)
     {

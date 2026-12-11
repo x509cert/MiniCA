@@ -6,7 +6,7 @@ internal sealed class ArgMap
 {
     private static readonly FrozenSet<string> BoolFlags = new[]
     {
-        "Root", "Subord", "Subordinate", "Leaf", "End", "Dump", "Tree", "Graph",
+        "Root", "Subord", "Subordinate", "Leaf", "End", "Dump", "Tree", "Graph", "Sign",
         "Recursive", "Recurse", "r", "Detailed", "Details", "Verbose", "v",
         "Help", "h", "?", "Interactive",
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
@@ -28,7 +28,9 @@ internal sealed class ArgMap
         "Issuer", "IssuerPassword", "IssuerPass",
         "Out", "Output",
         "Password", "Pass",
+        "Timestamp", "TimestampUrl", "TimestampServer",
         "In", "File", "Path", "Dir", "Folder",
+        "Certificate", "Cert",
     }.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
 
     private readonly Dictionary<string, string> _opts = new(StringComparer.OrdinalIgnoreCase);
